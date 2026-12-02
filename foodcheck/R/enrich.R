@@ -16,7 +16,12 @@ off_get <- function(url) {
   req <- httr2::request(url)
   req <- httr2::req_user_agent(req, OFF_UA)
   req <- httr2::req_timeout(req, 10)
+  req <- httr2::req_error(req, is_error = function(response) {
+    status <- httr2::resp_status(response)
+    status >= 400 && status != 404
+  })
   resp <- httr2::req_perform(req)
+  if (httr2::resp_status(resp) == 404) return(NULL)
   httr2::resp_body_json(resp, simplifyVector = FALSE)
 }
 
@@ -29,13 +34,16 @@ off_to_table <- function(product, how) {
   if ("sodium" %in% names(vals) && !is.na(vals["sodium"])) vals["sodium"] <- vals["sodium"] * 1000  # g -> mg
   if (all(is.na(vals))) return(NULL)
   code <- product$code %||% product$`_id` %||% ""
+  if (!grepl("^[0-9]+$", code)) return(NULL)
   list(
     product = paste0(product$product_name %||% "(no name)",
                      if (!is.null(product$brands) && nzchar(product$brands)) paste0(" \u00b7 ", product$brands) else ""),
     url = paste0("https://world.openfoodfacts.org/product/", code),
+    name = product$product_name %||% NA_character_,
+    brand = if (!is.null(product$brands) && nzchar(product$brands)) product$brands else NA_character_,
+    code = code,
     how = how,
-    values = data.frame(nutrient = unname(NUTRIENTS[names(vals)]), value = unname(vals),
-                        stringsAsFactors = FALSE)
+    values = vals
   )
 }
 
@@ -43,7 +51,9 @@ off_to_table <- function(product, how) {
 
 # Try every barcode first (exact), then a name + brand search (fuzzy).
 lookup_nutrition <- function(item) {
-  for (code in item$barcode_list[[1]]) {
+  raw_codes <- if (is.na(item$barcode)) character() else unlist(strsplit(item$barcode, "[;,/ ]+"))
+  codes <- unique(c(raw_codes[grepl("^[0-9]{6,}$", raw_codes)], item$barcode_list[[1]]))
+  for (code in codes) {
     res <- tryCatch(off_get(sprintf(
       "https://world.openfoodfacts.org/api/v2/product/%s.json?fields=code,product_name,brands,nutriments", code)),
       error = function(e) NULL)
@@ -52,7 +62,8 @@ lookup_nutrition <- function(item) {
       if (!is.null(tab)) return(tab)
     }
   }
-  terms <- trimws(paste(item$name, ifelse(is.na(item$brands), "", item$brands)))
+  terms <- trimws(paste(ifelse(is.na(item$name), "", item$name), ifelse(is.na(item$brands), "", item$brands)))
+  if (!nzchar(terms)) return(NULL)
   res <- tryCatch(off_get(paste0(
     "https://world.openfoodfacts.org/cgi/search.pl?search_simple=1&json=1&page_size=5",
     "&fields=code,product_name,brands,nutriments&search_terms=", utils::URLencode(terms, reserved = TRUE))),
@@ -63,4 +74,12 @@ lookup_nutrition <- function(item) {
     if (!is.null(tab)) return(tab)
   }
   NULL
+}
+
+# name / brand / barcode of a saved proposal (older proposals only kept "name · brand" and the url)
+online_fields <- function(source) {
+  parts <- strsplit(source$product %||% "", " · ", fixed = TRUE)[[1]]
+  list(name = source$name %||% if (length(parts) && parts[1] != "(no name)") parts[1] else NA_character_,
+       brands = source$brand %||% if (length(parts) > 1) parts[2] else NA_character_,
+       barcode = source$code %||% basename(source$url %||% NA_character_))
 }

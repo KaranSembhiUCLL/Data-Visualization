@@ -47,7 +47,7 @@ text_similarity <- function(d) {
   }
   score[barcode_hit] <- 1
 
-  dimnames(score) <- list(p$id, a$id)
+  dimnames(score) <- dimnames(name_sim) <- dimnames(brand_sim) <- dimnames(barcode_hit) <- list(p$id, a$id)
   list(score = score, name = name_sim, brand = brand_sim, barcode = barcode_hit,
        pending_ids = p$id, active_ids = a$id)
 }
@@ -60,6 +60,7 @@ text_similarity <- function(d) {
 # identical profiles score 1 and the score halves at distance 0.69.
 NUM_FEATURES <- c("energy", "protein", "fat", "saturated_fatty_acid",
                   "carbohydrates", "sugar", "dietary_fiber", "salt_filled")
+PROFILE_FIELDS <- setdiff(NUM_FEATURES, "energy")
 MIN_SHARED <- 5
 
 numeric_similarity <- function(d) {
@@ -78,13 +79,15 @@ numeric_similarity <- function(d) {
   dist <- sqrt(sumsq / pmax(n, 1))
   score <- exp(-dist)
   score[n < MIN_SHARED] <- 0
-  dimnames(score) <- list(p$id, a$id)
+  dimnames(score) <- dimnames(n) <- list(p$id, a$id)
   list(score = score, shared = n, pending_ids = p$id, active_ids = a$id)
 }
 
 # Best match per pending product (feeds Q1, Q5, Q6)
 best_matches <- function(sim) {
   s <- sim$score
+  if (!nrow(s)) return(data.frame(id = character(), best_id = character(), best_score = numeric(),
+                                  barcode_match = logical(), comparable = logical()))
   j <- max.col(s, ties.method = "first")
   out <- data.frame(id = rownames(s), best_id = colnames(s)[j],
              best_score = s[cbind(seq_len(nrow(s)), j)],
