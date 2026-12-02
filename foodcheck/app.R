@@ -1,395 +1,499 @@
 # ===========================================================================
-# FoodCheck - Team F8 - Validation of food products
-# Shiny app built from app_diagram.mmd. Every output answers one user
-# question (Q1-Q8). Run with:  shiny::runApp()
+# FoodCheck - Team F8
+# One dashboard that helps a dietitian check new foods, one by one:
+#   is it a food we already have (copy), a new food, or is something wrong?
+# Run with:  shiny::runApp()
 # ===========================================================================
 library(shiny)
 library(bslib)
-library(DT)
 
 for (f in list.files("R", full.names = TRUE)) source(f, encoding = "UTF-8")
 
-# Data is read once at start-up. The two files are NEVER merged:
-# input$dataset decides which one every screen works on.
+# ---- data + heavy work, once at start-up (saved in cache/ after the first run)
+# The two files are NEVER merged: input$dataset decides which one we work on.
 DATA <- list(
   text    = load_text("data/text_food.xlsx"),
   numeric = load_numeric("data/numeric_food.xlsx")
 )
-SIM_CACHE <- new.env()   # similarity() result per dataset, computed once
-
-pill <- function(status) {
-  cls <- c("Possible duplicate" = "dup", "New" = "new", "Too little data" = "na")[status]
-  sprintf('<span class="pill %s">%s</span>', cls, status)
-}
-sel_opt <- function(i) if (!length(i) || is.na(i[1])) list(mode = "single") else list(mode = "single", selected = i)
-fmt <- function(x, d = 1) ifelse(is.na(x), "\u2014", formatC(x, format = "f", digits = d, big.mark = ","))
+message("Getting everything ready (only slow the very first time)…")
+MODEL <- cached("match_model", c("data/text_food.xlsx", "R/model.R", "R/clean.R"),
+                train_match_model(DATA$text))
+SIM <- list(
+  text = cached("text_sim", c("data/text_food.xlsx", "R/similarity.R", "R/model.R", "R/clean.R"), {
+    s <- text_similarity(DATA$text, MODEL); s$best <- best_matches(s); s
+  }),
+  numeric = cached("numeric_sim", c("data/numeric_food.xlsx", "R/similarity.R", "R/clean.R"), {
+    s <- numeric_similarity(DATA$numeric); s$best <- best_matches(s); s$shared <- NULL; s
+  })
+)
+dimnames(SIM$text$barcode) <- dimnames(SIM$text$score)
+QUALITY <- quality_issues(DATA$numeric)
+WRONG_IDS <- unique(QUALITY$id[QUALITY$severity %in% c("Impossible", "Suspicious")])
+DATASET_NAME <- c(text = "Foods with a name", numeric = "Foods with only numbers")
 
 # ---------------------------------------------------------------- UI ------
-ui <- page_navbar(
-  title = "FoodCheck \u00b7 Team F8",
-  fillable = FALSE,
-  theme = bs_theme(
-    version = 5, bg = "#fbf8f1", fg = "#1e2b25", primary = "#1e2b25",
-    base_font = font_collection("IBM Plex Sans", "system-ui", "sans-serif"),
-    heading_font = font_collection("Fraunces", "Georgia", "serif"),
-    code_font = font_collection("IBM Plex Mono", "monospace")
-  ),
-  header = tags$head(
-    tags$link(rel = "stylesheet", href = "https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600&family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap"),
-    tags$link(rel = "stylesheet", href = "style.css"),
-    tags$script(src = "d3.min.js"),
-    tags$script(src = "charts.js")
-  ),
-  sidebar = sidebar(
-    width = 270,
-    radioButtons("dataset", "Dataset", c("Text (names, brands, barcodes)" = "text",
-                                         "Numeric (nutrients per 100 g)" = "numeric")),
-    sliderInput("threshold", "Similarity threshold", min = 0, max = 1, value = 0.8, step = 0.01),
-    p(class = "hint", "A pending product whose closest active product scores at or above this value is flagged as a possible duplicate."),
-    numericInput("top_n", "Closest matches to show (N)", value = 5, min = 1, max = 25),
-    radioButtons("sort_by", "Sort categories by", c("Unvalidated count" = "count", "Proportion unvalidated" = "proportion"))
-  ),
+# "?v=<time>" makes the browser fetch a file again after it changed (no stale cache)
+asset <- function(f) paste0(f, "?v=", as.integer(file.mtime(file.path("www", f))))
+seg <- function(id, choices, selected = NULL) div(class = "seg", radioButtons(id, NULL, choices, selected, inline = TRUE))
 
-  # ---- tab 1: the dietitian's workflow -----------------------------------
-  nav_panel(
-    "Validation desk",
-    uiOutput("status_counts"),
-    layout_columns(
-      fill = FALSE,
-      col_widths = c(4, 8),
-      card(card_header(span(class = "step", "1"), "Where is the backlog?", span(class = "qtag", "Q4")),
-           p(class = "hint", "Click a category to filter the list. Click it again to clear."),
-           uiOutput("uncat_note"),
-           d3Output("category_bar", "bar", "auto")),
-      card(card_header(span(class = "step", "2"), "Pending products, most likely duplicates first", span(class = "qtag", "Q1")),
-           uiOutput("category_chip"),
-           DTOutput("pending_table"))
-    ),
-    layout_columns(
-      fill = FALSE,
-      col_widths = c(5, 7),
-      card(card_header(span(class = "step", "3"), "Closest active products", span(class = "qtag", "Q8")),
-           uiOutput("match_summary"), DTOutput("match_table")),
-      card(card_header(span(class = "step", "4"), "Side-by-side comparison", span(class = "qtag", "Q2")),
-           uiOutput("compare_table"))
-    ),
-    card(card_header(span(class = "step", "5"), "Genuinely new? Look up nutritional values online", span(class = "qtag", "Q3")),
-         actionButton("enrich", "Auto-Enrich from Open Food Facts", class = "btn-dark", width = "fit-content"),
-         uiOutput("enrich_table"))
+ui <- page(
+  title = "FoodCheck",
+  theme = bs_theme(version = 5, bg = "#f3f5f8", fg = "#1c2433", primary = "#1b6fe8",
+                   base_font = font_collection("Inter", "system-ui", "-apple-system", "Segoe UI", "sans-serif")),
+  tags$head(
+    tags$link(rel = "stylesheet", href = "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap"),
+    tags$link(rel = "stylesheet", href = asset("style.css")),
+    tags$script(src = asset("d3.min.js")),
+    tags$script(src = asset("charts.js")),
+    tags$script(src = asset("app.js"))
   ),
-
-  # ---- tab 2: choosing the threshold --------------------------------------
-  nav_panel(
-    "Threshold lab",
-    layout_columns(
-      fill = FALSE,
-      col_widths = c(8, 4),
-      card(card_header("How close is each pending product to its best match?", span(class = "qtag", "Q6")),
-           d3Output("score_hist", "hist", "380px")),
-      card(card_header("What does this threshold mean?", span(class = "qtag", "Q5")),
-           uiOutput("threshold_story"))
-    )
+  div(class = "topbar",
+      div(class = "brand", span(class = "logo", "\U0001F957"),
+          div(div(class = "brand-name", "FoodCheck"), div(class = "brand-sub", "Keep the food list clean"))),
+      seg("dataset", setNames(names(DATASET_NAME), DATASET_NAME)),
+      div(class = "top-right",
+          div(class = "strict", span(class = "strict-lab", title = "Strict = only foods that are very alike are called a copy.", "How strict?"),
+              seg("strict", c(Easy = "easy", Normal = "normal", Strict = "strict"), "normal")),
+          downloadButton("download", "Download my work", class = "btn-top"))
   ),
-
-  # ---- tab 3: data quality (numeric file) ---------------------------------
-  nav_panel(
-    "Data quality",
-    layout_columns(
-      fill = FALSE,
-      col_widths = c(3, 9),
-      card(card_header("Filter"),
-           selectInput("nutrient", "Nutrient", c("All nutrients" = "all", setNames(names(NUTRIENTS), NUTRIENTS))),
-           p(class = "hint", "Pending products from the numeric file with missing required values or values that cannot be true. Starch, fibre and sodium are optional on EU labels, so missing values there are not flagged."),
-           uiOutput("quality_counts")),
-      card(card_header("Products to reject or enrich", span(class = "qtag", "Q7")), DTOutput("quality_table"))
-    )
+  div(class = "wrap",
+      uiOutput("summary"),
+      div(class = "main-grid",
+          div(class = "panel list-panel",
+              div(class = "panel-head", h2("Foods to check"),
+                  textInput("search", NULL, placeholder = "\U0001F50D  Search a food or brand")),
+              uiOutput("chips"),
+              div(id = "food_box", class = "food-list", uiOutput("food_list"))),
+          div(class = "panel detail-panel", uiOutput("detail"))
+      ),
+      div(class = "bottom-grid",
+          div(class = "panel",
+              h2("Which shelves have the most to check?"),
+              p(class = "hint", "Tap a shelf to see only its foods. Tap it again to see everything."),
+              uiOutput("shelves")),
+          div(class = "panel",
+              h2("How sure is the app?"),
+              uiOutput("howsure_lead"),
+              d3Output("score_hist", "hist", "250px"),
+              uiOutput("howsure"))
+      ),
+      div(class = "foot", "FoodCheck · Team F8 · The app gives a tip. You decide.")
   )
 )
 
 # ------------------------------------------------------------ server ------
 server <- function(input, output, session) {
 
-  # state that several views share (diagram: reactiveVal)
-  selected_item      <- reactiveVal(NULL)
-  selected_candidate <- reactiveVal(NULL)
-  selected_category  <- reactiveVal(NULL)
+  ds        <- reactive(input$dataset %||% "text")
+  db        <- reactive(DATA[[ds()]])
+  sim       <- reactive(SIM[[ds()]])
+  threshold <- reactive(STRICTNESS[[ds()]][[input$strict %||% "normal"]])
+  search    <- debounce(reactive(tolower(trimws(input$search %||% ""))), 250)
 
-  db <- reactive(DATA[[input$dataset]])
+  decisions <- reactiveVal(load_decisions())
+  sel_item  <- reactiveVal(NULL)   # the food we are looking at
+  sel_match <- reactiveVal(NULL)   # the food from the list we compare it with
+  filt      <- reactiveVal("todo")
+  shelf     <- reactiveVal(NULL)
+  web       <- reactiveVal(NULL)   # online lookup result
 
-  similarity <- reactive({
-    ds <- input$dataset
-    if (is.null(SIM_CACHE[[ds]])) {
-      withProgress(message = "Comparing every pending product with every active product\u2026", {
-        sim <- if (ds == "text") text_similarity(db()) else numeric_similarity(db())
-        sim$best <- best_matches(sim)
-        sim$known <- if (ds == "text") known_duplicate_scores(db()) else numeric(0)
-        SIM_CACHE[[ds]] <- sim
-      })
-    }
-    SIM_CACHE[[ds]]
-  })
-
-  # cheap step after the heavy one: apply the threshold
-  flagged <- reactive({
-    b <- similarity()$best
-    b$status <- ifelse(!b$comparable, "Too little data",
-                       ifelse(b$best_score >= input$threshold, "Possible duplicate", "New"))
-    b
-  })
-
-  # reset everything when the dataset changes, so an ID from the other file is never used
   observeEvent(input$dataset, {
-    selected_item(NULL); selected_candidate(NULL); selected_category(NULL)
-    updateSliderInput(session, "threshold", value = DEFAULT_THRESHOLD[[input$dataset]])
+    sel_item(NULL); sel_match(NULL); filt("todo"); shelf(NULL); web(NULL)
+    updateTextInput(session, "search", value = "")
   }, ignoreInit = TRUE)
 
-  # ---------------- Q5 status counts --------------------------------------
-  output$status_counts <- renderUI({
-    f <- flagged()
-    last <- if (input$dataset == "text")
-      value_box("Same barcode as an active product", sum(f$barcode_match), p("near-certain duplicates"), theme = "light")
-    else value_box("Too little data to compare", sum(f$status == "Too little data"), p("fewer than 5 nutrients known"), theme = "light")
-    layout_columns(
-      fill = FALSE,
-      value_box("Pending products", nrow(f), p(if (input$dataset == "text") "text file" else "numeric file"), theme = "light"),
-      value_box("Possible duplicates", sum(f$status == "Possible duplicate"), p(sprintf("score \u2265 %.2f", input$threshold)), theme = value_box_theme(bg = "#fbe3d9", fg = "#7a2a0e")),
-      value_box("New products", sum(f$status == "New"), p("need validation + values"), theme = value_box_theme(bg = "#dde8f6", fg = "#1d4f86")),
-      last
-    )
-  })
-
-  # ---------------- Q4 category bar ---------------------------------------
-  category_stats <- reactive({
-    d <- db()
-    long <- data.frame(cat = unlist(d$cat_list), active = rep(d$active, lengths(d$cat_list)))
-    s <- aggregate(cbind(pending = active == 0, active = active == 1) ~ cat, data = long, FUN = sum)
-    s$prop <- s$pending / (s$pending + s$active)
-    s <- s[s$pending > 0, ]
-    s[order(-(if (input$sort_by == "proportion") s$prop else s$pending)), ]
-  })
-  output$uncat_note <- renderUI({
-    s <- category_stats(); u <- s[s$cat == "Uncategorised", ]
-    if (!nrow(u)) return(NULL)
-    n <- sum(flagged()$id %in% db()$id[db()$active == 0])
-    p(strong(sprintf("%d of %d", u$pending, n)), " pending products have no category. ",
-      actionLink("show_uncat", "Show them"))
-  })
-  observeEvent(input$show_uncat, selected_category("Uncategorised"))
-  output$category_bar <- renderD3({
-    s <- category_stats(); s <- s[s$cat != "Uncategorised", ]
-    list(cat = I(s$cat), pending = I(s$pending), active = I(s$active), prop = I(s$prop),
-         sort_by = input$sort_by, selected = selected_category())
-  })
-  observeEvent(input$category_bar_click, {
-    clicked <- input$category_bar_click
-    selected_category(if (identical(clicked, selected_category())) NULL else clicked)
-  })
-  output$category_chip <- renderUI({
-    req(selected_category())
-    div(style = "margin-bottom:.5rem", span(class = "chip", "Category: ", selected_category(),
-                                            actionLink("clear_cat", "\u00d7")))
-  })
-  observeEvent(input$clear_cat, selected_category(NULL))
-
-  # ---------------- Q1 pending list ---------------------------------------
-  pending_view <- reactive({
-    d <- db(); f <- flagged()
-    item <- d[match(f$id, d$id), ]
-    best <- d[match(f$best_id, d$id), ]
-    v <- data.frame(id = f$id, product = item$label, status = f$status, score = f$best_score,
-                    best = ifelse(is.na(best$label), "\u2014", best$label), barcode = f$barcode_match,
+  # ---- one row per food to check: what the app thinks + what you decided
+  foods <- reactive({
+    d <- db(); b <- sim()$best; th <- threshold()
+    st <- ifelse(!b$comparable, "info", ifelse(b$best_score >= th, "copy", "new"))
+    if (ds() == "numeric") st[b$id %in% WRONG_IDS] <- "wrong"
+    dec <- decisions(); dec <- dec[dec$dataset == ds(), ]
+    f <- data.frame(id = b$id, status = st, score = b$best_score, best_id = b$best_id,
+                    barcode = b$barcode_match, decision = dec$decision[match(b$id, dec$id)],
                     stringsAsFactors = FALSE)
-    if (!is.null(selected_category())) {
-      keep <- vapply(item$cat_list, function(c) selected_category() %in% c, logical(1))
-      v <- v[keep, ]
-    }
-    v[order(-v$barcode, -ifelse(is.na(v$score), -1, v$score)), ]
-  })
-  output$pending_table <- renderDT({
-    v <- pending_view()
-    sel <- match(isolate(selected_item()), v$id)
-    show <- data.frame(
-      Product = ifelse(v$barcode, paste0(htmltools::htmlEscape(v$product), ' <span class="pill bad">same barcode</span>'), htmltools::htmlEscape(v$product)),
-      Status = pill(v$status), Score = v$score,
-      `Closest active product` = htmltools::htmlEscape(v$best), check.names = FALSE)
-    datatable(show, escape = FALSE, rownames = FALSE, fillContainer = FALSE,
-              selection = sel_opt(sel),
-              options = list(pageLength = 8, dom = "ftp", ordering = FALSE, scrollX = TRUE)) |>
-      formatRound("Score", 2) |>
-      formatStyle("Score", background = styleColorBar(c(0, 1), "#f3c9b8"),
-                  backgroundSize = "95% 70%", backgroundRepeat = "no-repeat", backgroundPosition = "center")
-  })
-  observeEvent(input$pending_table_rows_selected, {
-    id <- pending_view()$id[input$pending_table_rows_selected]
-    if (!identical(id, selected_item())) {
-      selected_item(id)
-      # new item -> old candidate is no longer valid; start from the best match
-      selected_candidate(flagged()$best_id[flagged()$id == id])
-    }
+    f$title <- food_title(d, f$id, ds())
+    f$sub <- food_sub(d, f$id, ds())
+    f$best_title <- ifelse(is.na(f$best_id), NA, food_title(d, f$best_id, ds()))
+    rank <- c(wrong = 1, copy = 2, new = 3, info = 4)[f$status]
+    f[order(rank, -ifelse(is.na(f$score), 0, f$score)), ]
   })
 
-  # ---------------- Q8 closest matches ------------------------------------
-  candidates <- reactive({
-    req(selected_item())
-    s <- similarity()$score[selected_item(), ]
-    o <- order(-s)[seq_len(min(input$top_n %||% 5, length(s)))]
-    list(top = data.frame(id = names(s)[o], score = s[o], stringsAsFactors = FALSE),
-         above = sum(s >= input$threshold))
-  })
-  output$match_summary <- renderUI({
-    if (is.null(selected_item())) return(p(class = "hint", "Select a pending product in step 2."))
-    f <- flagged()[flagged()$id == selected_item(), ]
-    if (f$status == "Too little data")
-      return(p(class = "hint", "This product has fewer than 5 nutrients filled in, so it cannot be compared. Check it in the Data quality tab."))
-    c <- candidates()
-    p(strong(c$above), sprintf(" active product%s score \u2265 %.2f. ", ifelse(c$above == 1, "", "s"), input$threshold),
-      if (c$above > 1) "Several variants may already exist." else "",
-      span(class = "hint", "Click a row to compare it."))
-  })
-  output$match_table <- renderDT({
-    req(selected_item())
-    f <- flagged()[flagged()$id == selected_item(), ]
-    req(f$status != "Too little data")
-    t <- candidates()$top; d <- db()
-    sel <- match(isolate(selected_candidate()), t$id)
-    show <- data.frame(`#` = seq_len(nrow(t)), `Active product` = d$label[match(t$id, d$id)],
-                       Score = t$score, check.names = FALSE)
-    datatable(show, rownames = FALSE, fillContainer = FALSE, selection = sel_opt(sel),
-              options = list(dom = "t", ordering = FALSE, pageLength = 25)) |>
-      formatRound("Score", 2) |>
-      formatStyle("Score", color = styleInterval(input$threshold - 1e-9, c("#1d4f86", "#9c3412")), fontWeight = "600")
-  })
-  observeEvent(input$match_table_rows_selected, {
-    id <- candidates()$top$id[input$match_table_rows_selected]
-    if (!identical(id, selected_candidate())) selected_candidate(id)
+  visible <- reactive({
+    f <- foods(); k <- filt()
+    f <- if (k == "done") f[!is.na(f$decision), ]
+         else if (k == "todo") f[is.na(f$decision), ]
+         else f[is.na(f$decision) & f$status == k, ]
+    if (!is.null(shelf())) {
+      d <- db(); cl <- d$cat_list[match(f$id, d$id)]
+      f <- f[vapply(cl, function(c) shelf() %in% c, logical(1)), ]
+    }
+    q <- search()
+    if (nzchar(q)) f <- f[grepl(q, tolower(paste(f$title, f$sub, f$best_title)), fixed = TRUE), ]
+    f
   })
 
-  # ---------------- Q2 comparison -----------------------------------------
-  mark <- function(s) {
-    if (is.na(s)) return('<td class="m none" title="missing">\u2013</td>')
-    if (s >= 0.9) '<td class="m same" title="same">\u25cf</td>'
-    else if (s >= 0.6) '<td class="m close" title="similar">\u25d0</td>'
-    else '<td class="m diff" title="different">\u25cb</td>'
+  # ---- selecting a food -------------------------------------------------
+  pick <- function(id) {
+    if (is.null(id) || is.na(id)) { sel_item(NULL); sel_match(NULL); return(invisible()) }
+    f <- isolate(foods())
+    sel_item(id)
+    sel_match(f$best_id[f$id == id])   # always start from the best match
+    web(NULL)
+    session$sendCustomMessage("fc-select", id)
   }
-  comparison <- reactive({
-    req(selected_item(), selected_candidate())
-    d <- db()
-    list(p = d[d$id == selected_item(), ], c = d[d$id == selected_candidate(), ],
-         score = similarity()$score[selected_item(), selected_candidate()])
+  observeEvent(input$pick, pick(input$pick))
+  observeEvent(input$pick_match, sel_match(input$pick_match))
+  observe({   # there is always a food on screen
+    f <- foods(); v <- visible(); s <- sel_item()
+    if (is.null(s) || !(s %in% f$id)) pick(if (nrow(v)) v$id[1] else NULL)
   })
-  output$compare_table <- renderUI({
-    if (is.null(selected_item())) return(p(class = "hint", "Select a pending product (step 2) and a match (step 3)."))
-    if (is.null(selected_candidate()) || is.na(selected_candidate())) return(p(class = "hint", "Select a match in step 3."))
-    x <- comparison(); P <- x$p; C <- x$c
-    e <- function(v) ifelse(is.na(v) | v == "", '<span class="hint">\u2014</span>', htmltools::htmlEscape(v))
-    if (input$dataset == "text") {
-      sim <- function(a, b, m = "cosine") if (is.na(a) || is.na(b)) NA else stringdist::stringsim(a, b, method = m, q = 3)
-      code_same <- if (!length(P$barcode_list[[1]]) || !length(C$barcode_list[[1]])) NA else as.numeric(any(P$barcode_list[[1]] %in% C$barcode_list[[1]]))
-      cat_same <- if (any(c(P$cat_list[[1]], C$cat_list[[1]]) == "Uncategorised")) NA else as.numeric(any(P$cat_list[[1]] %in% C$cat_list[[1]]))
-      rows <- list(
-        c("Name", e(P$name), e(C$name), mark(max(sim(P$name_norm, C$name_norm), sim(P$name_norm, C$remarks_norm), na.rm = TRUE))),
-        c("French name (remarks)", e(P$remarks), e(C$remarks), mark(sim(P$remarks_norm, C$remarks_norm))),
-        c("Brand", e(P$brands), e(C$brands), mark(sim(P$brand_norm, C$brand_norm, "jw"))),
-        c("Barcode", e(P$barcode), e(C$barcode), mark(code_same)),
-        c("Category", e(P$categories), e(C$categories), mark(cat_same)),
-        c("Source (bron)", e(P$bron), e(C$bron), mark(NA)))
-    } else {
-      rows <- lapply(c("energy", "protein", "fat", "saturated_fatty_acid", "carbohydrates", "sugar", "dietary_fiber", "salt_filled"), function(f) {
-        a <- P[[f]]; b <- C[[f]]
-        close <- if (is.na(a) || is.na(b)) NA else { dlt <- abs(a - b); if (dlt <= max(0.5, 0.05 * max(a, b))) 1 else if (dlt <= max(2, 0.2 * max(a, b))) 0.7 else 0 }
-        lab <- if (f == "salt_filled") "Salt" else NUTRIENTS[[f]]
-        c(lab, fmt(a), fmt(b), mark(close))
-      })
-      rows <- c(list(c("Category", e(P$categories), e(C$categories), mark(NA))), rows)
+
+  # ---- filters ----------------------------------------------------------
+  observeEvent(input$filter, filt(if (identical(input$filter, filt())) "todo" else input$filter))
+  observeEvent(input$shelf, shelf(if (identical(input$shelf, shelf())) NULL else input$shelf))
+  observeEvent(input$clear_shelf, shelf(NULL))
+
+  # ---- decisions (saved to decisions.csv) -------------------------------
+  set_decision <- function(id, what) {
+    d <- decisions(); d <- d[!(d$dataset == ds() & d$id == id), ]
+    if (!is.null(what)) {
+      m <- if (what == "copy") (sel_match() %||% NA_character_) else NA_character_
+      d <- rbind(d, data.frame(dataset = ds(), id = id, decision = what, match_id = m,
+                               time = format(Sys.time(), "%Y-%m-%d %H:%M"), stringsAsFactors = FALSE))
     }
-    body <- paste0(vapply(rows, function(r) sprintf("<tr><th>%s</th><td>%s</td><td>%s</td>%s</tr>", r[1], r[2], r[3], r[4]), ""), collapse = "")
-    dup <- x$score >= input$threshold
-    tagList(
-      HTML(sprintf('<table class="cmp"><tr><th></th><th>Pending \u00b7 %s</th><th>Active \u00b7 %s</th><th></th></tr>%s</table>', P$id, C$id, body)),
-      div(class = "verdict", HTML(sprintf(
-        "Score <b class='score'>%.2f</b> %s threshold %.2f \u2192 %s",
-        x$score, if (dup) "\u2265" else "<", input$threshold,
-        if (dup && input$dataset == "numeric") "<b>same nutrient profile:</b> likely a duplicate, but nutrients alone are no proof. Check the label before copying."
-        else if (dup) "<b>likely the same product:</b> copy the values from the active product."
-        else "<b>probably a new product:</b> validate it and look up its values (step 5)."))),
-      p(class = "hint", style = "margin-top:.4rem", "\u25cf same \u00a0 \u25d0 similar \u00a0 \u25cb different \u00a0 \u2013 missing")
-    )
+    decisions(d); save_decisions(d)
+  }
+  observeEvent(input$decide, {
+    id <- sel_item(); req(id, input$decide %in% names(DECISION))
+    f <- foods(); v <- visible()$id; todo <- f$id[is.na(f$decision)]
+    pos <- match(id, v)
+    after <- if (!is.na(pos) && pos < length(v)) v[(pos + 1):length(v)] else character(0)
+    nxt <- setdiff(intersect(c(after, v), todo), id)[1]
+    set_decision(id, input$decide)
+    showNotification(paste0("✓ ", f$title[f$id == id], ": ", DECISION[[input$decide]]), duration = 3, type = "message")
+    if (!is.na(nxt)) pick(nxt)
+  })
+  observeEvent(input$undo, { req(sel_item()); set_decision(sel_item(), NULL) })
+
+  # ---- online lookup (text file only) -----------------------------------
+  observeEvent(input$lookup, {
+    id <- sel_item(); req(ds() == "text", id)
+    item <- db()[db()$id == id, ]
+    res <- withProgress(message = "Looking for this food online…",
+                        tryCatch(lookup_nutrition(item), error = function(e) list(error = conditionMessage(e))))
+    web(list(id = id, res = res))
   })
 
-  # ---------------- Q3 web enrichment -------------------------------------
-  web_values <- eventReactive(input$enrich, {
-    req(input$dataset == "text", selected_item())
-    item <- db()[db()$id == selected_item(), ]
-    res <- tryCatch(lookup_nutrition(item), error = function(e) list(error = conditionMessage(e)))
-    list(id = selected_item(), res = res)
-  })
-  output$enrich_table <- renderUI({
-    if (input$dataset == "numeric")
-      return(p(class = "hint", "Only available for the text file: the numeric file has no product name or barcode to search with."))
-    if (is.null(selected_item())) return(p(class = "hint", "Select a pending product first."))
-    w <- if (input$enrich > 0) web_values() else NULL
-    if (is.null(w) || !identical(w$id, selected_item()))
-      return(p(class = "hint", "Searches by barcode first, then by name and brand. The values are a proposal: the dietitian confirms them."))
-    if (is.null(w$res)) return(p("Nothing found on Open Food Facts for this product. The dietitian has to enter the values by hand."))
-    if (!is.null(w$res$error)) return(p(class = "pill bad", w$res$error))
-    v <- w$res$values
-    tagList(
-      p(strong(w$res$product), span(class = "hint", paste0(" \u00b7 found by ", w$res$how, " \u00b7 ")),
-        a("open source page \u2197", href = w$res$url, target = "_blank")),
-      HTML(paste0('<table class="cmp"><tr><th>Nutrient</th><td><b>Proposed value / 100 g</b></td></tr>',
-                  paste0(sprintf("<tr><th>%s</th><td class='mono'>%s</td></tr>", v$nutrient, fmt(v$value)), collapse = ""),
-                  "</table>"))
-    )
+  # ---- top card: progress ring + tiles ----------------------------------
+  output$summary <- renderUI({
+    f <- foods(); total <- nrow(f); done <- sum(!is.na(f$decision)); todo <- f[is.na(f$decision), ]
+    keys <- if (ds() == "text") c("copy", "new") else c("copy", "new", "wrong", "info")
+    tiles <- lapply(keys, function(k) {
+      n <- sum(todo$status == k)
+      tags$button(class = paste0("tile t-", k, if (filt() == k) " on" else ""),
+                  `data-input` = "filter", `data-value` = k,
+                  title = paste("Show only:", STATUS[[k]]$tile),
+                  div(class = "tile-top", span(class = "tile-ico", STATUS[[k]]$icon), span(class = "tile-num", n)),
+                  div(class = "tile-lab", STATUS[[k]]$tile),
+                  div(class = "tile-bar", span(style = sprintf("width:%.0f%%", 100 * n / max(1, nrow(todo))))))
+    })
+    msg <- if (done == 0) "Tap a food in the list to start."
+           else if (done == total) "\U0001F389 All done! Great job."
+           else sprintf("Nice work! %d done, keep going.", done)
+    div(class = "panel summary",
+        div(class = "sum-left",
+            HTML(ring_svg(done, total)),
+            div(class = "sum-eq",
+                h2(DATASET_NAME[[ds()]]),
+                div(class = "eq",
+                    div(class = "eq-cell", div(class = "eq-num", total), div(class = "eq-lab", "To check")),
+                    div(class = "eq-op", "−"),
+                    div(class = "eq-cell", div(class = "eq-num ok", done), div(class = "eq-lab", "Done")),
+                    div(class = "eq-op", "="),
+                    div(class = "eq-cell", div(class = "eq-num big", total - done), div(class = "eq-lab", "Left"))),
+                p(class = "hint", msg))),
+        div(class = paste0("tiles n", length(keys)), tiles))
   })
 
-  # ---------------- Q6 histogram ------------------------------------------
+  # ---- list -------------------------------------------------------------
+  output$chips <- renderUI({
+    f <- foods(); todo <- f[is.na(f$decision), ]
+    keys <- c("todo", if (ds() == "text") c("copy", "new") else c("copy", "new", "wrong", "info"), "done")
+    lab <- c(todo = "To do", copy = "Copies?", new = "New", wrong = "Wrong", info = "No info", done = "Done")
+    n <- c(todo = nrow(todo), sapply(setdiff(keys, c("todo", "done")), function(k) sum(todo$status == k)),
+           done = sum(!is.na(f$decision)))
+    div(class = "chips",
+        lapply(keys, function(k) tags$button(class = paste0("chip c-", k, if (filt() == k) " on" else ""),
+                                             `data-input` = "filter", `data-value` = k,
+                                             lab[[k]], span(class = "chip-n", n[[k]]))),
+        if (!is.null(shelf())) tags$button(class = "chip shelf-chip on", `data-input` = "clear_shelf", `data-value` = "x",
+                                           "\U0001F5C2 ", if (shelf() == "Uncategorised") "No shelf" else cap(shelf()), " ×"))
+  })
+
+  output$food_list <- renderUI({
+    v <- visible()
+    if (!nrow(v)) return(div(class = "empty", if (filt() == "done") "Nothing done yet." else "\U0001F389 Nothing left here!"))
+    text <- ds() == "text"
+    right <- ifelse(!is.na(v$decision), '<span class="r-done">✓</span>',
+             ifelse(v$status == "wrong", '<span class="r-ico">⚠️</span>',
+             ifelse(v$status == "info", '<span class="r-ico">?</span>',
+                    sprintf('<span class="r-pct">%s</span><span class="r-cap">%s</span>', pct(v$score),
+                            ifelse(v$barcode, "same barcode", if (text) "chance same" else "alike")))))
+    line2 <- ifelse(!is.na(v$decision), paste0('<span class="t-dec">', DECISION[v$decision], "</span>"),
+                    paste0(esc(v$sub), ' · <span class="t-st">', vapply(v$status, function(s) STATUS[[s]]$label, ""), "</span>"))
+    HTML(paste0(sprintf(
+      '<div class="fc-row s-%s%s" data-id="%s" role="button" tabindex="0"><span class="dot"></span><div class="txt"><div class="t1">%s</div><div class="t2">%s</div></div><div class="right">%s</div></div>',
+      v$status, ifelse(is.na(v$decision), "", " done"), v$id, esc(v$title), line2, right), collapse = ""))
+  })
+
+  # ---- the food on screen ----------------------------------------------
+  like_word <- function(s, barcode, text) {
+    if (isTRUE(barcode)) return("Same barcode: this is surely the same food")
+    if (is.na(s)) return("")
+    if (text) { if (s >= .8) "Very likely the same food" else if (s >= .5) "Probably the same food"
+                else if (s >= .2) "Maybe the same food" else "Probably a different food" }
+    else { if (s >= .98) "Almost exactly the same numbers" else if (s >= .95) "Very close numbers"
+           else if (s >= .85) "Numbers a bit alike" else "Different numbers" }
+  }
+  mark <- function(s) {
+    if (is.na(s)) return('<td class="m none"><span class="mi">?</span>Unknown</td>')
+    if (s >= .9) '<td class="m same"><span class="mi">✓</span>Same</td>'
+    else if (s >= .6) '<td class="m close"><span class="mi">≈</span>Almost</td>'
+    else '<td class="m diff"><span class="mi">✗</span>Different</td>'
+  }
+  macro_bar <- function(r) {
+    k <- c(Carbs = 4 * r$carbohydrates, Fat = 9 * r$fat, Protein = 4 * r$protein)
+    if (any(is.na(k)) || sum(k) <= 0) return('<span class="hint">not enough numbers</span>')
+    p <- 100 * k / sum(k)
+    sprintf('<div class="macro"><span class="mc c" style="width:%.1f%%"></span><span class="mc f" style="width:%.1f%%"></span><span class="mc p" style="width:%.1f%%"></span></div><div class="macro-lab"><i class="c"></i>Carbs %.0f%% <i class="f"></i>Fat %.0f%% <i class="p"></i>Protein %.0f%%</div>',
+            p[1], p[2], p[3], p[1], p[2], p[3])
+  }
+
+  output$detail <- renderUI({
+    id <- sel_item()
+    if (is.null(id)) return(div(class = "empty big", "\U0001F448 Pick a food from the list."))
+    text <- ds() == "text"; th <- threshold()
+    f <- foods(); me <- f[f$id == id, ]; d <- db(); P <- d[d$id == id, ]
+    mid <- sel_match()
+    C <- if (!is.null(mid) && length(mid) && !is.na(mid)) d[d$id == mid, ] else NULL
+    sc <- if (!is.null(C)) sim()$score[id, mid] else NA
+    bc <- text && !is.null(C) && isTRUE(sim()$barcode[id, mid])
+    e <- function(v) ifelse(is.na(v) | v == "", '<span class="hint">—</span>', esc(v))
+
+    head <- div(class = "d-head",
+                span(class = paste0("badge-st s-", me$status), STATUS[[me$status]]$icon, " ", STATUS[[me$status]]$label),
+                h1(me$title), div(class = "d-sub", me$sub))
+
+    decided <- if (!is.na(me$decision)) {
+      dd <- decisions(); dd <- dd[dd$dataset == ds() & dd$id == id, ]
+      div(class = "decided", span("✅ You said: ", strong(DECISION[[me$decision]])),
+          span(class = "hint", dd$time), tags$a(href = "#", class = "undo", `data-input` = "undo", `data-value` = id, "Undo"))
+    }
+
+    # the app's tip, in one big coloured box
+    issues <- QUALITY[QUALITY$id == id, ]
+    tip <- switch(me$status,
+      wrong = div(class = "verdict v-wrong", h3("Some numbers can't be right"),
+                  tags$ul(lapply(issues$issue[issues$severity != "Missing"], tags$li)),
+                  p(class = "tipline", "\U0001F4A1 Tip: remove it, or fix the numbers from the package.")),
+      info = div(class = "verdict v-info", h3("We don't know enough about this food"),
+                 p(sprintf("Fewer than %d of its 8 numbers are filled in, so we can't compare it with other foods.", MIN_SHARED)),
+                 p(class = "tipline", "\U0001F4A1 Tip: look at the package and fill in the numbers, or remove it.")),
+      {
+        meter <- if (!is.na(sc)) div(class = "meter",
+          div(class = "meter-top", span(class = "meter-num", if (bc) "100%" else pct(sc)),
+              span(class = "meter-word", like_word(sc, bc, text))),
+          div(class = paste0("meter-bar ", if (sc >= th) "hi" else "lo"),
+              span(style = sprintf("width:%.0f%%", 100 * sc)),
+              tags$i(class = "meter-line", style = sprintf("left:%.0f%%", 100 * th), title = "From here on the app calls it a copy")),
+          div(class = "meter-cap", if (text) "Chance that it is the same food" else "How alike the numbers are",
+              span(class = "hint", " · the line = where the app starts calling it a copy"))
+        )
+        if (me$status == "copy")
+          div(class = "verdict v-copy",
+              h3(if (text) "This food is probably already in the list" else "A food with the same numbers is already in the list"),
+              p("It looks like ", strong(me$best_title), "."),
+              meter,
+              if (!text) p(class = "tipline", "\U0001F4A1 Careful: two different foods can have the same numbers. Check the package."))
+        else
+          div(class = "verdict v-new", h3("This looks like a new food"),
+              p("Nothing in the list looks the same. The closest is ", strong(me$best_title), "."),
+              meter)
+      })
+
+    # the three big buttons
+    sugg <- me$status
+    btn <- function(k, ico, big, small, disabled = FALSE) {
+      b <- tags$button(class = paste0("act a-", k, if (sugg == k) " suggested" else "", if (identical(me$decision, k)) " chosen" else ""),
+                       `data-input` = "decide", `data-value` = k,
+                       if (sugg == k) span(class = "act-tip", "⭐ App's tip"),
+                       span(class = "act-ico", ico), span(class = "act-big", big), span(class = "act-small", small))
+      if (disabled) b$attribs$disabled <- "disabled"
+      b
+    }
+    actions <- div(class = "actions",
+      h3("What do you say?"),
+      div(class = "act-row",
+          btn("copy", "\U0001F501", "Same food", if (is.null(C)) "No match to copy from" else "Copy the values of the match", is.null(C)),
+          btn("new", "✨", "New food", "Add it to the list"),
+          btn("wrong", "\U0001F5D1️", "Wrong", "Remove it")))
+
+    # side by side
+    compare <- if (!is.null(C) || !text) {
+      if (text) {
+        s <- function(a, b, m = "cosine") if (is.na(a) || is.na(b)) NA else stringdist::stringsim(a, b, method = m, q = 3)
+        name_s <- max(s(P$name_norm, C$name_norm), s(P$name_norm, C$remarks_norm), na.rm = TRUE)
+        code_same <- if (!length(P$barcode_list[[1]]) || !length(C$barcode_list[[1]])) NA else as.numeric(any(P$barcode_list[[1]] %in% C$barcode_list[[1]]))
+        cat_same <- if (any(c(P$cat_list[[1]], C$cat_list[[1]]) == "Uncategorised")) NA else as.numeric(any(P$cat_list[[1]] %in% C$cat_list[[1]]))
+        brand_s <- s(P$brand_norm, C$brand_norm, "jw")
+        rows <- list(
+          c("Name", e(P$name), e(C$name), mark(name_s)),
+          c("French name", e(P$remarks), e(C$remarks), mark(s(P$remarks_norm, C$remarks_norm))),
+          c("Brand", e(P$brands), e(C$brands), mark(brand_s)),
+          c("Barcode", e(P$barcode), e(C$barcode), mark(code_same)),
+          c("Shelf", e(cap(P$categories)), e(cap(C$categories)), mark(cat_same)))
+        why <- if (bc) "They have the same barcode, so it is surely the same food."
+               else sprintf("The names %s, and %s.",
+                            if (name_s >= .8) "look a lot alike" else if (name_s >= .5) "look a bit alike" else "do not look alike",
+                            if (is.na(brand_s)) "we don't know one of the brands" else if (brand_s >= .9) "the brand is the same" else "the brand is different")
+      } else {
+        fields <- c("energy", "protein", "fat", "saturated_fatty_acid", "carbohydrates", "sugar", "dietary_fiber", "salt_filled")
+        close_n <- 0; both_n <- 0
+        rows <- lapply(fields, function(fl) {
+          a <- P[[fl]]; b <- if (is.null(C)) NA else C[[fl]]
+          cl <- if (is.na(a) || is.na(b)) NA else { dl <- abs(a - b); if (dl <= max(.5, .05 * max(a, b))) 1 else if (dl <= max(2, .2 * max(a, b))) .7 else 0 }
+          if (!is.na(cl)) { both_n <<- both_n + 1; if (cl >= .7) close_n <<- close_n + 1 }
+          lab <- if (fl == "salt_filled") "Salt (g)" else if (fl == "energy") "Energy (kcal)" else paste(NUTRIENTS[[fl]], "(g)")
+          c(lab, fmt(a), fmt(b), mark(cl))
+        })
+        rows <- c(list(c("Shelf", e(cap(P$categories)), if (is.null(C)) "" else e(cap(C$categories)), "<td></td>"),
+                       c("Calories from", macro_bar(P), if (is.null(C)) "" else macro_bar(C), "<td></td>")), rows)
+        why <- if (is.null(C)) NULL else sprintf("%d of the %d numbers they both have are (almost) the same.", close_n, both_n)
+      }
+      row_html <- if (is.null(C)) function(r) sprintf("<tr><th>%s</th><td>%s</td></tr>", r[1], r[2])
+                  else function(r) sprintf("<tr><th>%s</th><td>%s</td><td>%s</td>%s</tr>", r[1], r[2], r[3], r[4])
+      body <- paste0(vapply(rows, row_html, ""), collapse = "")
+      div(class = "compare",
+          h3(if (is.null(C)) "What we know about it" else "Side by side"),
+          if (!is.null(why)) p(class = "why", "\U0001F50E ", why),
+          HTML(sprintf('<div class="tbl-wrap"><table class="cmp"><thead><tr><th></th><th>This new food</th>%s</tr></thead><tbody>%s</tbody></table></div>',
+                       if (is.null(C)) "" else "<th>Already in the list</th><th></th>", body)))
+    }
+
+    # other look-alikes
+    others <- if (me$status != "info") {
+      row <- sim()$score[id, ]; o <- order(-row)[1:5]
+      div(class = "others", h3("Other foods that look alike"),
+          p(class = "hint", "Tap one to compare it instead."),
+          div(class = "other-row", lapply(o, function(j) {
+            oid <- names(row)[j]
+            tags$button(class = paste0("other", if (identical(oid, mid)) " on" else ""),
+                        `data-input` = "pick_match", `data-value` = oid,
+                        span(class = "o-name", food_title(d, oid, ds())),
+                        span(class = "o-sub", food_sub(d, oid, ds())),
+                        span(class = "o-pct", pct(row[j])))
+          })))
+    }
+
+    # online values (text only)
+    online <- if (text) {
+      w <- web(); res <- if (!is.null(w) && identical(w$id, id)) w$res else "none"
+      body <- if (identical(res, "none")) NULL
+        else if (is.null(res)) p(class = "why", "\U0001F937 We found nothing online for this food. Type the values from the package.")
+        else if (!is.null(res$error)) p(class = "why bad", "We could not reach the website. Is the internet on?")
+        else {
+          v <- res$values; kcal <- v$value[v$nutrient == NUTRIENTS[["energy"]]]
+          v <- v[v$nutrient != NUTRIENTS[["energy"]] & !is.na(v$value), ]
+          unit <- ifelse(grepl("mg", v$nutrient), "", " g")
+          div(class = "facts",
+              div(class = "facts-head", div(div(class = "facts-name", res$product),
+                                            div(class = "hint", "Found by ", res$how, " · ", tags$a(href = res$url, target = "_blank", "see the source ↗"))),
+                  div(class = "facts-kcal", span(fmt(kcal, 0)), "kcal")),
+              HTML(macro_bar(list(carbohydrates = v$value[v$nutrient == NUTRIENTS[["carbohydrates"]]][1],
+                                  fat = v$value[v$nutrient == NUTRIENTS[["fat"]]][1],
+                                  protein = v$value[v$nutrient == NUTRIENTS[["protein"]]][1]))),
+              HTML(paste0('<table class="cmp facts-tbl">', paste0(sprintf("<tr><th>%s</th><td>%s%s</td></tr>", v$nutrient, fmt(v$value), unit), collapse = ""), "</table>")),
+              p(class = "hint", "Per 100 g. These numbers are a proposal: check them before you use them."))
+        }
+      div(class = "online", h3("Find its nutrition values online"),
+          p(class = "hint", "We look on Open Food Facts: first with the barcode, then with the name and brand."),
+          tags$button(class = "btn-soft", `data-input` = "lookup", `data-value` = id, "\U0001F50E Look it up"),
+          body)
+    } else if (me$status == "new")
+      p(class = "hint online", "Foods with only numbers have no name or barcode, so we can't look them up online.")
+
+    tagList(head, decided, tip, actions, compare, others, online)
+  })
+
+  # ---- shelves ----------------------------------------------------------
+  output$shelves <- renderUI({
+    f <- foods(); todo <- f[is.na(f$decision), ]; d <- db()
+    cl <- unlist(d$cat_list[match(todo$id, d$id)])
+    if (!length(cl)) return(p(class = "hint", "Nothing left to check."))
+    tab <- sort(table(cl), decreasing = TRUE)
+    unc <- if ("Uncategorised" %in% names(tab)) tab[["Uncategorised"]] else 0
+    tab <- head(tab[names(tab) != "Uncategorised"], 8)
+    mx <- max(c(tab, 1))
+    tagList(
+      if (length(tab)) div(class = "shelves", lapply(names(tab), function(k)
+        tags$button(class = paste0("shelf", if (identical(shelf(), k)) " on" else ""),
+                    `data-input` = "shelf", `data-value` = k,
+                    span(class = "shelf-name", cap(k)),
+                    span(class = "shelf-bar", span(style = sprintf("width:%.0f%%", 100 * tab[[k]] / mx))),
+                    span(class = "shelf-n", tab[[k]])))),
+      if (unc > 0) p(class = "noshelf", sprintf("\U0001F4E6 %d foods have no shelf yet. ", unc),
+                     tags$a(href = "#", `data-input` = "shelf", `data-value` = "Uncategorised", "Show them")))
+  })
+
+  # ---- how sure is the app ---------------------------------------------
+  output$howsure_lead <- renderUI({
+    p(class = "hint", "Every food to check is in one of these bars. ",
+      span(class = "key k-copy", "Orange"), " = could be a copy. ",
+      span(class = "key k-new", "Green"), " = looks new. ",
+      "The dashed line moves when you change ", strong("How strict?"), " at the top.")
+  })
   output$score_hist <- renderD3({
-    sim <- similarity()
-    s <- sim$best$best_score[sim$best$comparable]
-    list(scores = I(s), known = I(sim$known), threshold = input$threshold, min_x = 0)
+    b <- sim()$best; text <- ds() == "text"
+    list(scores = I(b$best_score[b$comparable]), known = I(if (text) MODEL$known else numeric(0)),
+         threshold = threshold(), min_x = if (text) 0 else 0.6,
+         xlab = if (text) "Chance it is the same food as its best match →" else "How alike the numbers are →")
   })
-  observeEvent(input$score_hist_threshold, updateSliderInput(session, "threshold", value = input$score_hist_threshold))
-  output$threshold_story <- renderUI({
-    f <- flagged(); k <- similarity()$known; th <- input$threshold
-    tagList(
-      p(sprintf("At threshold %.2f:", th)),
-      tags$ul(
-        tags$li(strong(sum(f$status == "Possible duplicate")), " pending products flagged as possible duplicates"),
-        tags$li(strong(sum(f$status == "New")), " treated as new"),
-        if (any(f$status == "Too little data")) tags$li(strong(sum(f$status == "Too little data")), " cannot be compared (too few nutrients)")
-      ),
-      if (length(k)) p(sprintf("Of the %d known duplicates (active products that share a barcode), ", length(k)),
-                       strong(sprintf("%.0f%%", 100 * mean(k >= th))),
-                       " would be found by name and brand alone. Names differ a lot (Dutch vs French, extra words), which is why a shared barcode always counts as a match.")
-      else p("The numeric file has no barcodes or names, so there are no known duplicates to test against. Nutrients alone cannot prove two products are the same: 316 rows in this file have exactly the same values as another row."),
-      p(class = "hint", "Lower threshold: more real duplicates found, but more false alarms for the dietitian. Higher threshold: fewer false alarms, more duplicates slip into the database. Drag the dashed line or use the slider.")
-    )
+  output$howsure <- renderUI({
+    th <- threshold()
+    if (ds() == "text") {
+      k <- MODEL$known; n <- length(k)
+      found <- sum(k >= th); old <- sum(MODEL$known_old >= 0.8)
+      tagList(
+        div(class = "proof",
+            div(class = "proof-cell good", div(class = "proof-num", sprintf("%d of %d", found, n)),
+                div(class = "proof-lab", "known copies found now")),
+            div(class = "proof-cell", div(class = "proof-num", sprintf("%d of %d", old, n)),
+                div(class = "proof-lab", "with our old fixed rule"))),
+        p(class = "hint", sprintf(paste(
+          "How do we know? %d pairs of approved foods share a barcode, so they are surely copies (the little lines under the chart).",
+          "The app learned from them how much the name, the brand and the shelf matter, and was tested on pairs it had not seen.",
+          "Easier = more copies found, but more false alarms. Stricter = fewer false alarms, but more copies slip through."), n)))
+    } else {
+      p(class = "hint", "These foods have only numbers, no name or barcode. Different foods can have the same numbers: 316 rows in this file have exactly the same numbers as another row. So the app can only give a hint here: always check the package.")
+    }
   })
 
-  # ---------------- Q7 data quality (numeric file only) ------------------
-  quality_flags <- reactive({
-    q <- quality_issues(DATA$numeric)
-    if (input$nutrient != "all") q <- q[q$nutrient == input$nutrient, ]
-    q
-  })
-  output$quality_counts <- renderUI({
-    q <- quality_flags()
-    tagList(
-      p(strong(length(unique(q$id[q$severity == "Impossible"]))), " products with impossible values"),
-      p(strong(length(unique(q$id[q$severity == "Suspicious"]))), " with energy that does not match the macros"),
-      p(strong(length(unique(q$id[q$severity == "Missing"]))), " with missing required values")
-    )
-  })
-  output$quality_table <- renderDT({
-    q <- quality_flags(); d <- DATA$numeric
-    cls <- c(Impossible = "bad", Suspicious = "warn", Missing = "na")[as.character(q$severity)]
-    show <- data.frame(Product = d$label[match(q$id, d$id)],
-                       Nutrient = ifelse(q$nutrient %in% names(NUTRIENTS), NUTRIENTS[q$nutrient], q$nutrient),
-                       Value = q$value, Reason = q$issue,
-                       Flag = sprintf('<span class="pill %s">%s</span>', cls, q$severity), check.names = FALSE)
-    datatable(show, escape = FALSE, rownames = FALSE, fillContainer = FALSE, selection = "none",
-              options = list(pageLength = 15, dom = "ftp", order = list()))
-  })
+  # ---- download ---------------------------------------------------------
+  output$download <- downloadHandler(
+    filename = function() paste0("foodcheck-my-work-", Sys.Date(), ".csv"),
+    content = function(file) {
+      d <- decisions()
+      out <- do.call(rbind, lapply(split(d, d$dataset), function(x) {
+        D <- DATA[[x$dataset[1]]]
+        data.frame(file = DATASET_NAME[[x$dataset[1]]], food = food_title(D, x$id, x$dataset[1]), id = x$id,
+                   decision = unname(DECISION[x$decision]),
+                   same_as = ifelse(is.na(x$match_id) | x$match_id == "", "", food_title(D, x$match_id, x$dataset[1])),
+                   time = x$time, stringsAsFactors = FALSE)
+      }))
+      if (is.null(out)) out <- data.frame(file = character(), food = character(), id = character(),
+                                          decision = character(), same_as = character(), time = character())
+      utils::write.csv(out, file, row.names = FALSE)
+    })
 }
 
 shinyApp(ui, server)

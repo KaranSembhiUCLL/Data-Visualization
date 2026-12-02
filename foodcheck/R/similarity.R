@@ -1,26 +1,19 @@
 # ---------------------------------------------------------------------------
 # similarity.R - one definition of "similar" per dataset
-# Both return a list with a pending x active score matrix (0-1) and parts.
+# Both return a list with a pending x active score matrix (0-1).
 # ---------------------------------------------------------------------------
 
 # TEXT dataset -------------------------------------------------------------
-# score = 1                                    if a barcode is shared
-#       = 0.8 * name + 0.2 * brand             if both brands are known
-#       = name                                 if a brand is missing
-# name  = cosine similarity of character 3-grams (robust to word order and
-#         small typos: "chips paprika" ~ "paprika chips"), best of the
-#         active product's name and its French name (remarks)
-# brand = Jaro-Winkler similarity (brands are short, typos sit at the end)
-TEXT_WEIGHTS <- c(name = 0.8, brand = 0.2)
-
-text_similarity <- function(d) {
+# score = 1                       if a barcode is shared (surely the same food)
+#       = model probability       otherwise (see model.R), from:
+#   name  = cosine similarity of character 3-grams (robust to word order and
+#           small typos), best of the active product's name and French name
+#   brand = Jaro-Winkler similarity (NA if a brand is missing)
+#   category = do they share a category (unknown if one has none)
+text_similarity <- function(d, model) {
   p <- d[d$active == 0, ]
   a <- d[d$active == 1, ]
-  pn <- ifelse(is.na(p$name_norm), "", p$name_norm)
-  an <- ifelse(is.na(a$name_norm), "", a$name_norm)
-  # Active names are mostly Dutch with a French name in "remarks", while
-  # scanned products often arrive in French: compare against both, keep max.
-  ar <- ifelse(is.na(a$remarks_norm), "", a$remarks_norm)
+  pn <- .nz(p$name_norm); an <- .nz(a$name_norm); ar <- .nz(a$remarks_norm)
   name_sim <- stringdist::stringsimmatrix(pn, an, method = "cosine", q = 3)
   rem_sim  <- stringdist::stringsimmatrix(pn, ar, method = "cosine", q = 3)
   name_sim[is.na(name_sim)] <- 0; rem_sim[is.na(rem_sim)] <- 0
@@ -34,8 +27,17 @@ text_similarity <- function(d) {
   okp <- which(!is.na(ip)); oka <- which(!is.na(ia))
   brand_sim[okp, oka] <- bsim_u[ip[okp], ia[oka], drop = FALSE]
 
-  score <- ifelse(is.na(brand_sim), name_sim,
-                  TEXT_WEIGHTS["name"] * name_sim + TEXT_WEIGHTS["brand"] * brand_sim)
+  # category: shared / different / unknown
+  a_unc <- vapply(a$cat_list, function(c) "Uncategorised" %in% c, logical(1))
+  cat_missing <- matrix(as.numeric(a_unc), nrow(p), nrow(a), byrow = TRUE)
+  cat_same <- matrix(0, nrow(p), nrow(a))
+  for (i in seq_len(nrow(p))) {
+    pc <- p$cat_list[[i]]
+    if ("Uncategorised" %in% pc) { cat_missing[i, ] <- 1; next }
+    cat_same[i, ] <- vapply(a$cat_list, function(c) any(c %in% pc), logical(1)) & !a_unc
+  }
+
+  score <- predict_match(model, name_sim, brand_sim, cat_same, cat_missing)
 
   # shared barcode = same product, whatever the name says
   code_owner <- rep(seq_len(nrow(a)), lengths(a$barcode_list))
@@ -47,9 +49,8 @@ text_similarity <- function(d) {
   }
   score[barcode_hit] <- 1
 
-  dimnames(score) <- list(p$id, a$id)
-  list(score = score, name = name_sim, brand = brand_sim, barcode = barcode_hit,
-       pending_ids = p$id, active_ids = a$id)
+  dimnames(score) <- dimnames(barcode_hit) <- list(p$id, a$id)
+  list(score = score, barcode = barcode_hit, pending_ids = p$id, active_ids = a$id)
 }
 
 # NUMERIC dataset ----------------------------------------------------------
@@ -66,7 +67,6 @@ numeric_similarity <- function(d) {
   p <- d[d$active == 0, ]
   a <- d[d$active == 1, ]
   sumsq <- matrix(0, nrow(p), nrow(a)); n <- matrix(0L, nrow(p), nrow(a))
-  per_feature <- list()
   for (f in NUM_FEATURES) {
     xa <- log1p(pmax(a[[f]], 0)); xp <- log1p(pmax(p[[f]], 0))
     s <- sd(xa, na.rm = TRUE)
@@ -82,7 +82,7 @@ numeric_similarity <- function(d) {
   list(score = score, shared = n, pending_ids = p$id, active_ids = a$id)
 }
 
-# Best match per pending product (feeds Q1, Q5, Q6)
+# Best match per pending product
 best_matches <- function(sim) {
   s <- sim$score
   j <- max.col(s, ties.method = "first")
@@ -97,33 +97,4 @@ best_matches <- function(sim) {
     out$best_id[!out$comparable] <- NA
   }
   out
-}
-
-DEFAULT_THRESHOLD <- c(text = 0.80, numeric = 0.95)
-
-# Known duplicates for calibration (text only): pairs of ACTIVE products that
-# share a barcode. Their scores show how many real duplicates a threshold keeps.
-known_duplicate_scores <- function(d) {
-  a <- d[d$active == 1, ]
-  codes <- unlist(a$barcode_list); owner <- rep(seq_len(nrow(a)), lengths(a$barcode_list))
-  dup <- unique(codes[duplicated(codes)])
-  pairs <- t(vapply(dup, function(c) { o <- unique(owner[codes == c]); c(o[1], o[2]) }, numeric(2)))
-  pairs <- pairs[!is.na(pairs[, 2]), , drop = FALSE]
-  i <- pairs[, 1]; j <- pairs[, 2]
-  nm <- function(x) ifelse(is.na(x), "", x)
-  s <- pmax(stringdist::stringsim(nm(a$name_norm[i]), nm(a$name_norm[j]), method = "cosine", q = 3),
-            stringdist::stringsim(nm(a$name_norm[i]), nm(a$remarks_norm[j]), method = "cosine", q = 3),
-            stringdist::stringsim(nm(a$remarks_norm[i]), nm(a$name_norm[j]), method = "cosine", q = 3), na.rm = TRUE)
-  b <- stringdist::stringsim(a$brand_norm[i], a$brand_norm[j], method = "jw", p = 0.1)
-  ifelse(is.na(b), s, TEXT_WEIGHTS["name"] * s + TEXT_WEIGHTS["brand"] * b)
-}
-
-# D3 output helpers (JS side in www/charts.js)
-d3Output <- function(id, kind, height = "320px") {
-  shiny::div(id = id, class = paste0("d3-", kind), style = paste0("width:100%;height:", height))
-}
-renderD3 <- function(expr, env = parent.frame(), quoted = FALSE) {
-  if (!quoted) expr <- substitute(expr)
-  func <- shiny::exprToFunction(expr, env, quoted = TRUE)
-  shiny::createRenderFunction(func, function(value, session, name, ...) value)
 }
