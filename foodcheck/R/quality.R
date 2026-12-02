@@ -8,6 +8,8 @@ REQUIRED <- c("energy", "fat", "saturated_fatty_acid", "carbohydrates",
               "sugar", "protein", "salt")
 GRAM_FIELDS <- c("protein", "fat", "saturated_fatty_acid", "carbohydrates",
                  "sugar", "starch", "dietary_fiber", "salt")
+QUALITY_LABELS <- c(Missing = "Missing", Suspicious = "Suspicious", Impossible = "Invalid")
+QUALITY_TONES <- c(Missing = "verify", Suspicious = "suspicious", Impossible = "invalid")
 
 quality_issues <- function(d) {
   p <- d[d$active == 0, ]
@@ -22,6 +24,10 @@ quality_issues <- function(d) {
     miss <- is.na(p[[f]])
     if (f == "salt") miss <- is.na(p$salt_filled)
     add(which(miss), f, "Missing (required on EU labels)", "Missing")
+  }
+  for (f in c("energy", GRAM_FIELDS, "sodium")) {
+    r <- which(p[[f]] < 0)
+    add(r, f, "Negative nutrient value", "Impossible", p[[f]][r])
   }
   for (f in GRAM_FIELDS) {
     r <- which(p[[f]] > 100)
@@ -48,4 +54,43 @@ quality_issues <- function(d) {
   res <- do.call(rbind, out)
   res$severity <- factor(res$severity, c("Impossible", "Suspicious", "Missing"))
   res[order(res$severity, res$id), ]
+}
+
+quality_overview <- function(flags) {
+  affected <- unique(flags[c("id", "nutrient")])
+  totals <- table(affected$nutrient)
+  nutrients <- names(totals)[order(-as.integer(totals), NUTRIENTS[names(totals)])]
+  by_issue <- unique(flags[c("id", "nutrient", "severity")])
+  table(nutrient = factor(by_issue$nutrient, levels = nutrients),
+        issue = factor(by_issue$severity, levels = names(QUALITY_LABELS)))
+}
+
+# ---- Text file: checks on the product details (one row per product and issue) ----
+TEXT_ISSUES <- c(
+  barcode_dup = "Same barcode as another new product",
+  barcode_bad = "Barcode looks wrong",
+  no_barcode  = "No barcode",
+  no_brand    = "No brand",
+  no_category = "No category",
+  short_name  = "Very short name"
+)
+TEXT_ISSUE_TONES <- c(barcode_dup = "match", barcode_bad = "invalid", no_barcode = "verify",
+                      no_brand = "verify", no_category = "neutral", short_name = "suspicious")
+
+text_quality_issues <- function(d) {
+  p <- d[d$active == 0, ]
+  codes <- p$barcode_list
+  has_code <- lengths(codes) > 0
+  valid <- vapply(codes, function(x) any(nchar(x) %in% c(8, 12, 13, 14)), logical(1))
+  shared <- unlist(codes)[duplicated(unlist(codes))]
+  checks <- list(
+    barcode_dup = vapply(codes, function(x) any(x %in% shared), logical(1)),
+    barcode_bad = has_code & !valid,
+    no_barcode = !has_code,
+    no_brand = is.na(p$brands) | !nzchar(trimws(p$brands)),
+    no_category = vapply(p$cat_list, function(x) all(x == "Uncategorised"), logical(1)),
+    short_name = !is.na(p$name) & nchar(gsub("[^[:alpha:]]", "", p$name)) < 4)
+  out <- do.call(rbind, lapply(names(checks), function(k)
+    if (any(checks[[k]])) data.frame(id = p$id[checks[[k]]], issue = k, stringsAsFactors = FALSE)))
+  if (is.null(out)) data.frame(id = character(), issue = character()) else out
 }

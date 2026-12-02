@@ -60,16 +60,15 @@ split_barcodes <- function(x) {
 split_categories <- function(x) {
   lapply(x, function(c) {
     if (is.na(c) || trimws(c) == "") return("Uncategorised")
-    trimws(unlist(strsplit(c, ",")))
+    categories <- unique(trimws(unlist(strsplit(c, ","))))
+    categories <- categories[nzchar(categories)]
+    if (length(categories)) categories else "Uncategorised"
   })
 }
 
-load_text <- function(path) {
-  d <- readxl::read_excel(path, col_types = "text")
-  d <- as.data.frame(d, stringsAsFactors = FALSE)
+prepare_text <- function(d) {
   for (col in c("name", "remarks", "brands", "bron", "categories")) d[[col]] <- fix_mojibake(d[[col]])
   d$active <- as.integer(d$active)
-  d$id <- sprintf("T%04d", seq_len(nrow(d)))
   d$name_norm <- normalise_text(d$name)
   d$brand_norm <- normalise_text(d$brands)
   d$remarks_norm <- normalise_text(d$remarks)
@@ -79,6 +78,12 @@ load_text <- function(path) {
   d
 }
 
+load_text <- function(path) {
+  d <- as.data.frame(readxl::read_excel(path, col_types = "text"), stringsAsFactors = FALSE)
+  d$id <- sprintf("T%04d", seq_len(nrow(d)))
+  prepare_text(d)
+}
+
 NUTRIENTS <- c(
   energy = "Energy (kcal)", protein = "Protein", fat = "Fat",
   saturated_fatty_acid = "Saturated fat", carbohydrates = "Carbohydrates",
@@ -86,11 +91,8 @@ NUTRIENTS <- c(
   salt = "Salt", sodium = "Sodium (mg)"
 )
 
-load_numeric <- function(path) {
-  d <- readxl::read_excel(path)
-  d <- as.data.frame(d, stringsAsFactors = FALSE)
+prepare_numeric <- function(d) {
   d$active <- as.integer(d$active)
-  d$id <- sprintf("N%04d", seq_len(nrow(d)))
   # salt and sodium carry the same information (salt g = sodium mg / 400):
   # fill salt from sodium where only sodium is known, then use salt only.
   d$salt_filled <- ifelse(is.na(d$salt) & !is.na(d$sodium), d$sodium / 400, d$salt)
@@ -102,4 +104,10 @@ load_numeric <- function(path) {
     ifelse(is.na(d$energy), "?", format(round(d$energy), big.mark = ""))
   )
   d
+}
+
+load_numeric <- function(path) {
+  d <- as.data.frame(readxl::read_excel(path), stringsAsFactors = FALSE)
+  d$id <- sprintf("N%04d", seq_len(nrow(d)))
+  prepare_numeric(d)
 }
