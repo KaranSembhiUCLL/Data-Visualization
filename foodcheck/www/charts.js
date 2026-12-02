@@ -3,6 +3,7 @@
 //   bars  : foods to check, by how alike they are to their best match
 //   colour: orange = could be a copy (right of the line), green = looks new
 //   lines : known copies (approved foods sharing a barcode), text file only
+//   click : a bar -> input$score_hist_click (shows only those foods in the list)
 // ---------------------------------------------------------------------------
 (function () {
   const arr = x => Array.isArray(x) ? x : (x == null ? [] : [x]);
@@ -41,14 +42,26 @@
     svg.append("text").attr("class", "axis-title").attr("text-anchor", "end")
       .attr("x", W - m.r).attr("y", H - m.b + 30).text(data.xlab || "");
 
+    const band = data.band != null ? +data.band : null;
+    const isSel = b => band != null && Math.abs(b.x0 - band) < 1e-9;
     svg.append("g").selectAll("rect").data(bins).join("rect")
-      .attr("class", b => b.x0 >= thr - 1e-9 ? "bar copy" : "bar new")
+      .attr("class", b => (b.x0 >= thr - 1e-9 ? "bar copy" : "bar new") + (isSel(b) ? " sel" : band != null ? " dim" : ""))
       .attr("x", b => x(b.x0) + 1).attr("width", b => Math.max(0, x(b.x1) - x(b.x0) - 2))
       .attr("y", b => y(b.length)).attr("height", b => y(0) - y(b.length)).attr("rx", 3)
       .on("mousemove", (e, b) => showTip(e,
         `<b>${b.length} food${b.length === 1 ? "" : "s"}</b><br>${Math.round(100 * b.x0)}–${Math.round(100 * b.x1)}%<br>` +
-        `<span class="muted">${b.x0 >= thr - 1e-9 ? "could be a copy" : "looks new"}</span>`))
-      .on("mouseleave", hideTip);
+        `<span class="muted">${b.x0 >= thr - 1e-9 ? "could be a copy" : "looks new"}</span><br>` +
+        `<span class="muted">${isSel(b) ? "click to see all foods again" : "click to see these foods"}</span>`))
+      .on("mouseleave", hideTip)
+      // the chart is also an input: input$score_hist_click filters the list
+      .on("click", (e, b) => {
+        if (!b.length && !isSel(b)) return;
+        const i = bins.indexOf(b);
+        hideTip();
+        Shiny.setInputValue(el.id + "_click", { x0: b.x0, x1: b.x1, first: i === 0, last: i === bins.length - 1, n: Date.now() }, { priority: "event" });
+        const list = document.querySelector(".list-panel");
+        if (list && !isSel(b)) list.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
 
     if (known.length) {
       const ry = H - m.b + 44;

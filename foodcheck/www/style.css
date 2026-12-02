@@ -245,3 +245,44 @@ h3 { font-size:.95rem; font-weight:700; margin:0 0 .5rem; }
 #shiny-notification-panel { bottom:16px; right:16px; }
 .shiny-notification { border-radius:12px; border:none; background:var(--ink); color:#fff; box-shadow:0 8px 24px rgba(0,0,0,.18); opacity:1; }
 .shiny-notification-close { color:#fff; }
+
+/* histogram bars are buttons too */
+.d3-hist .bar { cursor:pointer; transition:opacity .15s; }
+.d3-hist .bar.dim { opacity:.3; }
+.d3-hist .bar.sel { stroke:var(--ink); stroke-width:2px; }
+
+/* "Why does the app think this?" — points per clue */
+.whybox { margin-top:22px; }
+.pts-bar { position:relative; display:flex; height:16px; border-radius:16px; background:#e9edf3; margin:10px 0 4px; }
+.pts-seg { display:block; height:100%; }
+.pts-seg:first-child { border-radius:16px 0 0 16px; }
+.pts-seg.p-name, .pts-dot.p-name { background:var(--blue); }
+.pts-seg.p-brand, .pts-dot.p-brand { background:#8e5bd8; }
+.pts-seg.p-shelf, .pts-dot.p-shelf { background:#aab3c0; }
+.pts-seg + .pts-seg { border-left:2px solid #fff; }
+.pts-goal { position:absolute; top:-5px; bottom:-5px; width:0; border-left:2px dashed var(--ink); }
+.pts-list { list-style:none; padding:0; margin:10px 0 6px; }
+.pts-list li { display:flex; align-items:center; gap:8px; padding:5px 0; border-bottom:1px solid var(--line); font-size:.9rem; }
+.pts-dot { width:10px; height:10px; border-radius:50%; flex:none; }
+.pts-word { flex:1; }
+.pts-n { font-weight:700; font-variant-numeric:tabular-nums; }
+.pts-total { font-size:.9rem; border-radius:10px; padding:8px 12px; }
+.pts-total.hi { background:var(--copy-bg); color:var(--copy-ink); }
+.pts-total.lo { background:var(--new-bg); color:var(--new-ink); }
+
+/* statistics under the histogram */
+.proof-ci { font-size:.72rem; opacity:.85; margin-top:2px; }
+.fair { border-radius:12px; padding:9px 12px; font-size:.86rem; margin-bottom:8px; }
+.fair.ok { background:var(--new-bg); color:var(--new-ink); }
+.fair.maybe { background:var(--bg); color:var(--ink); }
+
+/* new food form + online values */
+.btn-add { margin-right:8px; }
+.form-2 { display:grid; grid-template-columns:1fr 1fr; gap:0 12px; }
+.form-4 { display:grid; grid-template-columns:repeat(4, 1fr); gap:0 10px; }
+.form-2 .form-group, .form-4 .form-group { width:auto; }
+.modal-content { border-radius:16px; border:0; }
+.t-web { color:var(--blue); font-weight:600; white-space:nowrap; }
+.t-added { background:var(--blue-soft); color:var(--blue); font-weight:600; border-radius:999px; padding:0 7px; font-size:.72rem; white-space:nowrap; }
+.web-line { margin-top:4px; }
+.why.ok { background:var(--blue-soft); color:var(--ink); }
