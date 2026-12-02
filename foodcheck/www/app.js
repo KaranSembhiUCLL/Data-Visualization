@@ -26,6 +26,12 @@
   $(document).on("keydown", ".fc-row", function (e) {
     if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $(this).trigger("click"); }
   });
+  // tapping a shelf: jump up to the list so you see what changed
+  $(document).on("click", ".shelf, .noshelf a", function () {
+    if (this.classList.contains("on")) return;
+    const list = document.querySelector(".list-panel");
+    if (list) list.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
   $(document).on("click", "[data-input]", function (e) {
     e.preventDefault();
     if (this.disabled) return;

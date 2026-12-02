@@ -29,9 +29,10 @@ off_to_table <- function(product, how) {
   if ("sodium" %in% names(vals) && !is.na(vals["sodium"])) vals["sodium"] <- vals["sodium"] * 1000  # g -> mg
   if (all(is.na(vals))) return(NULL)
   code <- product$code %||% product$`_id` %||% ""
+  brands <- sub("^[a-z]{2}:", "", unlist(product$brands))          # new API: list of brands
+  brands <- paste(brands[nzchar(brands)], collapse = ", ")
   list(
-    product = paste0(product$product_name %||% "(no name)",
-                     if (!is.null(product$brands) && nzchar(product$brands)) paste0(" \u00b7 ", product$brands) else ""),
+    product = paste0(product$product_name %||% "(no name)", if (nzchar(brands)) paste0(" \u00b7 ", brands) else ""),
     url = paste0("https://world.openfoodfacts.org/product/", code),
     how = how,
     values = data.frame(nutrient = unname(NUTRIENTS[names(vals)]), value = unname(vals),
@@ -52,15 +53,23 @@ lookup_nutrition <- function(item) {
       if (!is.null(tab)) return(tab)
     }
   }
-  terms <- trimws(paste(item$name, ifelse(is.na(item$brands), "", item$brands)))
-  res <- tryCatch(off_get(paste0(
-    "https://world.openfoodfacts.org/cgi/search.pl?search_simple=1&json=1&page_size=5",
-    "&fields=code,product_name,brands,nutriments&search_terms=", utils::URLencode(terms, reserved = TRUE))),
-    error = function(e) structure(list(), error = conditionMessage(e)))
-  if (!is.null(attr(res, "error"))) stop("Open Food Facts could not be reached: ", attr(res, "error"))
-  for (prod in res$products) {
-    tab <- off_to_table(prod, paste0("name search \u201c", terms, "\u201d"))
-    if (!is.null(tab)) return(tab)
+  # name + brand first, then the name alone (the search wants every word to match)
+  tries <- unique(c(trimws(paste(item$name, ifelse(is.na(item$brands), "", item$brands))), trimws(item$name)))
+  for (terms in tries[!is.na(tries) & nzchar(tries)]) {
+    q <- utils::URLencode(terms, reserved = TRUE)
+    # new search API first; the old one (search.pl) is often unavailable
+    res <- tryCatch({
+      r <- off_get(paste0("https://search.openfoodfacts.org/search?page_size=5&fields=code,product_name,brands,nutriments&q=", q))
+      list(products = r$hits)
+    }, error = function(e) tryCatch(off_get(paste0(
+      "https://world.openfoodfacts.org/cgi/search.pl?search_simple=1&json=1&page_size=5",
+      "&fields=code,product_name,brands,nutriments&search_terms=", q)),
+      error = function(e2) structure(list(), error = conditionMessage(e2))))
+    if (!is.null(attr(res, "error"))) stop("Open Food Facts could not be reached: ", attr(res, "error"))
+    for (prod in res$products) {
+      tab <- off_to_table(prod, paste0("name search \u201c", terms, "\u201d"))
+      if (!is.null(tab)) return(tab)
+    }
   }
   NULL
 }

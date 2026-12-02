@@ -1,0 +1,87 @@
+// tests/ui_test.mjs - clicks through the real app in Chrome and catches JavaScript errors.
+// 1. run the app on port 3838
+// 2. start Chrome:  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless=new --remote-debugging-port=9333 --user-data-dir=/tmp/fc-chrome about:blank &
+// 3. node tests/ui_test.mjs .
+// Note: it decides one food and undoes it again (decisions.csv ends as it was).
+const [,, dir] = process.argv;
+const fs = await import("fs");
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const v = await (await fetch("http://127.0.0.1:9333/json/new?http://127.0.0.1:3838", { method: "PUT" })).json();
+const ws = new WebSocket(v.webSocketDebuggerUrl); let id = 0; const pend = {}; const errors = [];
+ws.onmessage = e => { const m = JSON.parse(e.data);
+  if (m.id && pend[m.id]) { pend[m.id](m.result); delete pend[m.id]; }
+  if (m.method === "Runtime.exceptionThrown") errors.push("JS exception: " + m.params.exceptionDetails.exception?.description);
+  if (m.method === "Runtime.consoleAPICalled" && m.params.type === "error") errors.push("console.error: " + m.params.args.map(a => a.value || a.description).join(" "));
+  if (m.method === "Network.responseReceived" && m.params.response.status >= 400) errors.push("HTTP " + m.params.response.status + " " + m.params.response.url);
+};
+await new Promise(r => ws.onopen = r);
+const send = (method, params = {}) => new Promise(r => { pend[++id] = r; ws.send(JSON.stringify({ id, method, params })); });
+const ev = async x => (await send("Runtime.evaluate", { expression: x, awaitPromise: true, returnByValue: true })).result.value;
+await send("Runtime.enable"); await send("Network.enable");
+await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false });
+await send("Page.reload"); await sleep(8000);
+let ok = 0, bad = 0;
+const check = (what, cond) => { cond ? ok++ : bad++; console.log((cond ? "  ✓ " : "  ✗ FAILED: ") + what); };
+const q = s => ev(`(() => { ${s} })()`);
+const wait = ms => sleep(ms);
+
+check("page styled (style.css loaded)", await q(`return getComputedStyle(document.querySelector('.topbar')).display === 'flex'`));
+check("D3 chart drawn", await q(`return document.querySelectorAll('.d3-hist rect.bar').length > 10`));
+check("Shiny shows no red error in any output", await q(`return document.querySelectorAll('.shiny-output-error:not(.shiny-output-error-validation)').length === 0`));
+const t0 = await q(`return document.querySelector('.d-head h1').textContent`);
+await q(`document.querySelectorAll('.fc-row')[3].click()`); await wait(1500);
+check("click a food in the list → it opens on the right", await q(`return document.querySelector('.d-head h1').textContent === document.querySelectorAll('.fc-row')[3].querySelector('.t1').textContent`));
+check("clicked row is highlighted", await q(`return document.querySelectorAll('.fc-row')[3].classList.contains('on')`));
+await q(`document.querySelector('.tile.t-copy').click()`); await wait(1500);
+check("tile 'Could be a copy' → only orange rows", await q(`const r=[...document.querySelectorAll('.fc-row')]; return r.length>0 && r.every(x=>x.classList.contains('s-copy'))`));
+await q(`document.querySelector('.chip.c-todo').click()`); await wait(1500);
+await q(`document.querySelector('.shelf').click()`); await wait(1500);
+check("shelf bar → shelf chip appears", await q(`return !!document.querySelector('.shelf-chip')`));
+await q(`document.querySelector('.shelf-chip').click()`); await wait(1500);
+check("shelf chip × → filter gone", await q(`return !document.querySelector('.shelf-chip')`));
+const nb = await q(`const b=[...document.querySelectorAll('.d3-hist rect.bar')].find(r=>r.__data__.length>3); b.dispatchEvent(new MouseEvent('click',{bubbles:true})); return b.__data__.length`); await wait(1800);
+check(`histogram bar → list shows its ${nb} foods`, await q(`return document.querySelectorAll('.fc-row').length`) === nb);
+check("histogram bar highlighted, others dimmed", await q(`return document.querySelectorAll('.d3-hist rect.sel').length===1 && document.querySelectorAll('.d3-hist rect.dim').length>5`));
+await q(`document.querySelector('.shelf-chip').click()`); await wait(1500);
+check("bar chip × → all foods back", await q(`return document.querySelectorAll('.fc-row').length > 100`));
+await q(`const i=document.querySelector('#search'); i.value='kip'; $(i).trigger('input').trigger('change')`); await wait(1800);
+check("search 'kip' filters the list", await q(`const r=[...document.querySelectorAll('.fc-row')]; return r.length>0 && r.length<20`));
+await q(`const i=document.querySelector('#search'); i.value=''; $(i).trigger('input').trigger('change')`); await wait(1800);
+await q(`[...document.querySelectorAll('.fc-row.s-copy')].find(r=>!r.textContent.includes('same barcode')).click()`); await wait(1500);
+check("'Why does the app think this?' box with points", await q(`return !!document.querySelector('.pts-bar') && document.querySelectorAll('.pts-list li').length===3`));
+const other = await q(`const o=document.querySelectorAll('.other')[1]; o.click(); return o.querySelector('.o-name').textContent`); await wait(1500);
+check("click another look-alike → compared instead", await q(`return document.querySelector('.other.on .o-name').textContent`) === other);
+const before = await q(`return document.querySelector('.d-head h1').textContent`);
+const done0 = +await q(`return document.querySelectorAll('.eq-num')[1].textContent`);
+await q(`document.querySelector('.act.a-new').click()`); await wait(2000);
+check("button 'New food' → saved + next food opens", await q(`return document.querySelector('.d-head h1').textContent`) !== before);
+check("notification shown", await q(`return document.querySelectorAll('.shiny-notification').length > 0`));
+check("'Done' counter goes up by 1", +await q(`return document.querySelectorAll('.eq-num')[1].textContent`) === done0 + 1);
+await q(`document.querySelector('.chip.c-done').click()`); await wait(1500);
+await q(`[...document.querySelectorAll('.fc-row')].find(r=>r.querySelector('.t1').textContent===${JSON.stringify(before)}).click()`); await wait(1500);
+check("under 'Done' the food shows 'You said'", await q(`return document.querySelector('.decided') !== null`));
+await q(`document.querySelector('.undo').click()`); await wait(1800);
+check("Undo → 'Done' counter back", +await q(`return document.querySelectorAll('.eq-num')[1].textContent`) === done0);
+await q(`document.querySelector('.chip.c-done').click()`); await wait(1200);
+const nNormal = +await q(`return document.querySelector('.tile.t-copy .tile-num').textContent`);
+await q(`document.querySelector('input[name=strict][value=easy]').click()`); await wait(2000);
+const nEasy = +await q(`return document.querySelector('.tile.t-copy .tile-num').textContent`);
+check(`'How strict?' Easy → more copies (${nNormal} → ${nEasy}) and the line moves`, nEasy > nNormal && await q(`return document.querySelector('.thr-lab').textContent`) === "copy from 20%");
+await q(`document.querySelector('input[name=strict][value=normal]').click()`); await wait(1500);
+await q(`document.getElementById('add_open').click()`); await wait(1500);
+check("'Add a food' opens the form", await q(`return !!document.getElementById('new_name')`));
+await q(`document.querySelector('.modal-footer button[data-dismiss], .modal-footer button[data-bs-dismiss]').click()`); await wait(1200);
+check("Cancel closes it (nothing added)", await q(`return !document.querySelector('.modal.show')`) && await q(`return document.querySelector('.eq-num').textContent`) === "152");
+await q(`document.querySelector('input[name=dataset][value=numeric]').click()`); await wait(3000);
+check("switch to 'Foods with only numbers' → 4 tiles", await q(`return document.querySelectorAll('.tile').length`) === 4);
+check("numeric chart drawn (60–100%)", await q(`return document.querySelectorAll('.d3-hist rect.bar').length > 10`));
+await q(`document.querySelector('.tile.t-wrong').click()`); await wait(1500);
+check("'Wrong numbers' food explains what is wrong", await q(`return document.querySelector('.v-wrong li') !== null`));
+check("download link present", await q(`return !!document.querySelector('#download[href]')`));
+check("no Shiny errors after all clicks", await q(`return document.querySelectorAll('.shiny-output-error:not(.shiny-output-error-validation)').length === 0`));
+check("no JavaScript errors / failed files", errors.length === 0);
+errors.forEach(e => console.log("     " + e));
+await q(`window.scrollTo(0,0)`); await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 1700, deviceScaleFactor: 1, mobile: false }); await wait(1200);
+const s = await send("Page.captureScreenshot", { format: "png" }); fs.writeFileSync(dir + "/ui_final.png", Buffer.from(s.data, "base64"));
+console.log(`\n${ok} passed, ${bad} failed`);
+process.exit(0);

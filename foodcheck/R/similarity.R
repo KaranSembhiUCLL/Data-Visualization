@@ -25,7 +25,8 @@ text_similarity <- function(d, model) {
   brand_sim <- matrix(NA_real_, nrow(p), nrow(a))
   ip <- match(p$brand_norm, ub_p); ia <- match(a$brand_norm, ub_a)
   okp <- which(!is.na(ip)); oka <- which(!is.na(ia))
-  brand_sim[okp, oka] <- bsim_u[ip[okp], ia[oka], drop = FALSE]
+  if (length(okp) && length(oka))   # (a single new food without a brand has nothing to compare)
+    brand_sim[okp, oka] <- bsim_u[ip[okp], ia[oka], drop = FALSE]
 
   # category: shared / different / unknown
   a_unc <- vapply(a$cat_list, function(c) "Uncategorised" %in% c, logical(1))

@@ -88,3 +88,39 @@ digest_key <- function(s) {
   f <- tempfile(); writeLines(s, f); on.exit(unlink(f))
   substr(unname(tools::md5sum(f)), 1, 12)
 }
+
+# ---- "Why does the app think this?" (text file) ----------------------------
+# The model is a plain sum, so we can show it as points (x10 to get round numbers):
+#   points = 10 x weight x clue      chance = plogis(start + total / 10)
+# Same clues as R/model.R pair_features() / R/similarity.R, so the sum matches the score.
+match_points <- function(model, P, C) {
+  b <- model$coef
+  sim <- function(x, y, ...) { s <- stringdist::stringsim(.nz(x), .nz(y), ...); ifelse(is.na(s), 0, s) }
+  name <- max(sim(P$name_norm, C$name_norm, method = "cosine", q = 3),
+              sim(P$name_norm, C$remarks_norm, method = "cosine", q = 3))
+  brand <- if (is.na(P$brand_norm) || is.na(C$brand_norm)) NA
+           else stringdist::stringsim(P$brand_norm, C$brand_norm, method = "jw", p = 0.1)
+  cats <- c(P$cat_list[[1]], C$cat_list[[1]])
+  shelf <- if ("Uncategorised" %in% cats) NA else as.numeric(any(P$cat_list[[1]] %in% C$cat_list[[1]]))
+  pts <- c(name  = 10 * b[["name"]] * name,
+           brand = 10 * if (is.na(brand)) b[["brand_missing"]] else b[["brand"]] * brand,
+           shelf = 10 * if (is.na(shelf)) b[["cat_missing"]] else b[["cat_same"]] * shelf)
+  list(points = pts, clue = c(name = name, brand = brand, shelf = shelf),
+       max = 10 * (b[["name"]] + b[["brand"]] + max(b[["cat_same"]], b[["cat_missing"]])),
+       chance = unname(plogis(b[["(Intercept)"]] + sum(pts) / 10)))
+}
+points_needed <- function(model, th) 10 * (qlogis(th) - model$coef[["(Intercept)"]])
+
+# ---- "Can we trust it?" -------------------------------------------------------
+# Known copies = 117 pairs of approved foods with the same barcode.
+# Scores are cross-validated (5 folds), so the model never saw the pair it scores.
+model_proof <- function(model, th, old_th = 0.8) {
+  now <- model$known >= th; old <- model$known_old >= old_th; n <- length(now)
+  b <- sum(now & !old); c <- sum(!now & old)          # pairs where the two rules disagree
+  ci <- stats::binom.test(sum(now), n)$conf.int
+  list(n = n, found = sum(now), old = sum(old), lo = ci[1], hi = ci[2], b = b, c = c,
+       p = if (b + c > 0) stats::binom.test(b, b + c)$p.value else 1,   # exact McNemar test
+       fa = mean(model$false_alarm >= th), fa_old = mean(model$false_alarm_old >= old_th),
+       n_neg = length(model$false_alarm))
+}
+p_words <- function(p) if (p < 0.001) "p < 0.001" else sprintf("p = %.2f", p)

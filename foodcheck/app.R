@@ -7,7 +7,7 @@
 library(shiny)
 library(bslib)
 
-for (f in list.files("R", full.names = TRUE)) source(f, encoding = "UTF-8")
+for (f in list.files("R", full.names = TRUE)) source(f, encoding = "UTF-8", local = TRUE)  # same env as DATA/SIM
 
 # ---- data + heavy work, once at start-up (saved in cache/ after the first run)
 # The two files are NEVER merged: input$dataset decides which one we work on.
@@ -30,6 +30,10 @@ dimnames(SIM$text$barcode) <- dimnames(SIM$text$score)
 QUALITY <- quality_issues(DATA$numeric)
 WRONG_IDS <- unique(QUALITY$id[QUALITY$severity %in% c("Impossible", "Suspicious")])
 DATASET_NAME <- c(text = "Foods with a name", numeric = "Foods with only numbers")
+restore_added()        # foods typed in earlier (added_foods.csv)
+start_online_fetch()   # looks up new foods online in the background (fetch_online.R)
+TEXT_SHELVES <- sort(unique(setdiff(unlist(DATA$text$cat_list[DATA$text$active == 1]), "Uncategorised")))
+NUM_SHELVES  <- sort(unique(setdiff(unlist(DATA$numeric$cat_list[DATA$numeric$active == 1]), "Uncategorised")))
 
 # ---------------------------------------------------------------- UI ------
 # "?v=<time>" makes the browser fetch a file again after it changed (no stale cache)
@@ -42,6 +46,7 @@ ui <- page(
                    base_font = font_collection("Inter", "system-ui", "-apple-system", "Segoe UI", "sans-serif")),
   tags$head(
     tags$link(rel = "stylesheet", href = "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap"),
+    tags$link(rel = "icon", href = "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>\U0001F957</text></svg>"),
     tags$link(rel = "stylesheet", href = asset("style.css")),
     tags$script(src = asset("d3.min.js")),
     tags$script(src = asset("charts.js")),
@@ -54,6 +59,7 @@ ui <- page(
       div(class = "top-right",
           div(class = "strict", span(class = "strict-lab", title = "Strict = only foods that are very alike are called a copy.", "How strict?"),
               seg("strict", c(Easy = "easy", Normal = "normal", Strict = "strict"), "normal")),
+          actionButton("add_open", "Add a food", icon = icon("plus"), class = "btn-top btn-add"),
           downloadButton("download", "Download my work", class = "btn-top"))
   ),
   div(class = "wrap",
@@ -85,8 +91,13 @@ ui <- page(
 server <- function(input, output, session) {
 
   ds        <- reactive(input$dataset %||% "text")
-  db        <- reactive(DATA[[ds()]])
-  sim       <- reactive(SIM[[ds()]])
+  data_ver  <- reactiveVal(0)      # +1 when a food is added
+  db        <- reactive({ data_ver(); DATA[[ds()]] })
+  sim       <- reactive({ data_ver(); SIM[[ds()]] })
+  # online values found by the background job (or by "Look it up"); re-read when the file changes
+  online    <- reactivePoll(4000, session,
+                            function() if (file.exists(ONLINE_FILE)) file.mtime(ONLINE_FILE) else 0,
+                            read_online)
   threshold <- reactive(STRICTNESS[[ds()]][[input$strict %||% "normal"]])
   search    <- debounce(reactive(tolower(trimws(input$search %||% ""))), 250)
 
@@ -96,9 +107,10 @@ server <- function(input, output, session) {
   filt      <- reactiveVal("todo")
   shelf     <- reactiveVal(NULL)
   web       <- reactiveVal(NULL)   # online lookup result
+  band      <- reactiveVal(NULL)   # bar clicked in the "How sure" chart
 
   observeEvent(input$dataset, {
-    sel_item(NULL); sel_match(NULL); filt("todo"); shelf(NULL); web(NULL)
+    sel_item(NULL); sel_match(NULL); filt("todo"); shelf(NULL); web(NULL); band(NULL)
     updateTextInput(session, "search", value = "")
   }, ignoreInit = TRUE)
 
@@ -114,6 +126,8 @@ server <- function(input, output, session) {
     f$title <- food_title(d, f$id, ds())
     f$sub <- food_sub(d, f$id, ds())
     f$best_title <- ifelse(is.na(f$best_id), NA, food_title(d, f$best_id, ds()))
+    f$web <- ds() == "text" & f$id %in% online_found(online())
+    added <- load_added(); f$added <- f$id %in% (if (is.null(added)) character(0) else added$id)
     rank <- c(wrong = 1, copy = 2, new = 3, info = 4)[f$status]
     f[order(rank, -ifelse(is.na(f$score), 0, f$score)), ]
   })
@@ -126,6 +140,10 @@ server <- function(input, output, session) {
     if (!is.null(shelf())) {
       d <- db(); cl <- d$cat_list[match(f$id, d$id)]
       f <- f[vapply(cl, function(c) shelf() %in% c, logical(1)), ]
+    }
+    if (!is.null(bd <- band())) {
+      ok <- f$status != "info" & !is.na(f$score)
+      f <- f[ok & (isTRUE(bd$first) | f$score >= bd$x0) & (isTRUE(bd$last) | f$score < bd$x1), ]
     }
     q <- search()
     if (nzchar(q)) f <- f[grepl(q, tolower(paste(f$title, f$sub, f$best_title)), fixed = TRUE), ]
@@ -143,15 +161,21 @@ server <- function(input, output, session) {
   }
   observeEvent(input$pick, pick(input$pick))
   observeEvent(input$pick_match, sel_match(input$pick_match))
-  observe({   # there is always a food on screen
+  observe({   # there is always a food on screen, and it is one from the (filtered) list
     f <- foods(); v <- visible(); s <- sel_item()
-    if (is.null(s) || !(s %in% f$id)) pick(if (nrow(v)) v$id[1] else NULL)
+    if (is.null(s) || !(s %in% f$id) || (nrow(v) && !(s %in% v$id))) pick(if (nrow(v)) v$id[1] else NULL)
   })
 
   # ---- filters ----------------------------------------------------------
   observeEvent(input$filter, filt(if (identical(input$filter, filt())) "todo" else input$filter))
   observeEvent(input$shelf, shelf(if (identical(input$shelf, shelf())) NULL else input$shelf))
   observeEvent(input$clear_shelf, shelf(NULL))
+  # the histogram is also a filter: tap a bar to see its foods, tap it again to see all
+  observeEvent(input$score_hist_click, {
+    v <- input$score_hist_click
+    band(if (!is.null(band()) && abs(band()$x0 - v$x0) < 1e-9) NULL else v)
+  })
+  observeEvent(input$clear_band, band(NULL))
 
   # ---- decisions (saved to decisions.csv) -------------------------------
   set_decision <- function(id, what) {
@@ -173,7 +197,7 @@ server <- function(input, output, session) {
     showNotification(paste0("✓ ", f$title[f$id == id], ": ", DECISION[[input$decide]]), duration = 3, type = "message")
     if (!is.na(nxt)) pick(nxt)
   })
-  observeEvent(input$undo, { req(sel_item()); set_decision(sel_item(), NULL) })
+  observeEvent(input$undo, { id <- input$undo %||% sel_item(); req(id); set_decision(id, NULL) })
 
   # ---- online lookup (text file only) -----------------------------------
   observeEvent(input$lookup, {
@@ -181,7 +205,71 @@ server <- function(input, output, session) {
     item <- db()[db()$id == id, ]
     res <- withProgress(message = "Looking for this food online…",
                         tryCatch(lookup_nutrition(item), error = function(e) list(error = conditionMessage(e))))
+    if (is.null(res$error)) save_online(id, res)   # remember it for next time
     web(list(id = id, res = res))
+  })
+
+  # ---- a new food comes in (typed in, or scanned in the real app) --------
+  observeEvent(input$add_open, {
+    text <- ds() == "text"
+    num <- function(id, lab) numericInput(id, lab, NA, min = 0, step = 0.1)
+    showModal(modalDialog(
+      title = if (text) "Add a new food" else "Add a new food (numbers only)",
+      p(class = "hint", "The app checks it right away against all approved foods, and puts it in your list.",
+        if (text) " It also looks for its nutrition values online."),
+      if (text) tagList(
+        textInput("new_name", "Name *", placeholder = "e.g. Rice paper"),
+        div(class = "form-2", textInput("new_brand", "Brand", placeholder = "e.g. So Thai"),
+            textInput("new_barcode", "Barcode", placeholder = "e.g. 8715017720682")),
+        div(class = "form-2", selectizeInput("new_shelf", "Shelf", c("I don't know" = "", setNames(TEXT_SHELVES, cap(TEXT_SHELVES)))),
+            textInput("new_french", "French name", placeholder = "optional")))
+      else tagList(
+        p(class = "hint", "Per 100 g. Fill in at least 5 numbers."),
+        div(class = "form-4", num("new_energy", "Energy (kcal)"), num("new_protein", "Protein (g)"),
+            num("new_fat", "Fat (g)"), num("new_satfat", "Saturated fat (g)"),
+            num("new_carbs", "Carbs (g)"), num("new_sugar", "Sugar (g)"),
+            num("new_fibre", "Fibre (g)"), num("new_salt", "Salt (g)")),
+        selectizeInput("new_shelf", "Shelf", c("I don't know" = "", setNames(NUM_SHELVES, cap(NUM_SHELVES))))),
+      uiOutput("add_error"),
+      footer = tagList(modalButton("Cancel"), actionButton("add_go", "Check this food", class = "btn-primary")),
+      easyClose = TRUE))
+  })
+  add_error <- reactiveVal(NULL)
+  output$add_error <- renderUI(if (!is.null(add_error())) p(class = "why bad", add_error()))
+  observeEvent(input$add_open, add_error(NULL))
+  observeEvent(input$add_go, {
+    d <- ds()
+    vals <- if (d == "text") list(name = input$new_name, brands = input$new_brand, barcode = input$new_barcode,
+                                  categories = input$new_shelf, remarks = input$new_french)
+            else list(energy = input$new_energy, protein = input$new_protein, fat = input$new_fat,
+                      saturated_fatty_acid = input$new_satfat, carbohydrates = input$new_carbs, sugar = input$new_sugar,
+                      dietary_fiber = input$new_fibre, salt = input$new_salt, categories = input$new_shelf)
+    vals <- lapply(vals, function(v) if (is.null(v) || length(v) == 0) NA else v)
+    if (d == "text" && (is.na(vals$name) || !nzchar(trimws(vals$name)))) return(add_error("Please type a name."))
+    if (d == "numeric" && sum(!is.na(unlist(vals[NUM_FIELDS[NUM_FIELDS != "categories"]]))) < 1)
+      return(add_error("Please fill in some numbers."))
+    id <- next_id(DATA[[d]], d)
+    row <- make_row(DATA[[d]], d, id, vals)
+    add_rows(d, row); save_added(d, id, vals)
+    data_ver(data_ver() + 1)
+    removeModal()
+    filt("todo"); shelf(NULL); band(NULL); updateTextInput(session, "search", value = "")
+    pick(id)
+    if (d == "text") {   # look it up online at once, like the background job does
+      res <- withProgress(message = "Looking for this food online…",
+                          tryCatch(lookup_nutrition(DATA$text[DATA$text$id == id, ]), error = function(e) list(error = conditionMessage(e))))
+      if (is.null(res$error)) save_online(id, res)
+      web(list(id = id, res = res))
+    }
+    f <- foods()
+    showNotification(paste0("✓ Added. The app says: ", STATUS[[f$status[f$id == id]]]$label), duration = 5, type = "message")
+  })
+
+  # ---- welcome back: what the app found online since last time ----------
+  observeEvent(TRUE, once = TRUE, {
+    n <- length(intersect(online_found(online()), DATA$text$id[DATA$text$active == 0]))
+    if (n > 0) showNotification(sprintf("\U0001F310 Welcome back! The app found nutrition values online for %d new foods. Look for the \U0001F310 sign in the list.", n),
+                                duration = 8, type = "message")
   })
 
   # ---- top card: progress ring + tiles ----------------------------------
@@ -197,6 +285,12 @@ server <- function(input, output, session) {
                   div(class = "tile-lab", STATUS[[k]]$tile),
                   div(class = "tile-bar", span(style = sprintf("width:%.0f%%", 100 * n / max(1, nrow(todo))))))
     })
+    web_line <- if (ds() == "text") {
+      todo_new <- todo$id[todo$status == "new"]; got <- sum(todo_new %in% online_found(online()))
+      busy <- fetch_running()
+      p(class = "hint web-line", sprintf("\U0001F310 Values found online for %d of the %d new foods%s", got, length(todo_new),
+                                         if (busy) " · still looking…" else "."))
+    }
     msg <- if (done == 0) "Tap a food in the list to start."
            else if (done == total) "\U0001F389 All done! Great job."
            else sprintf("Nice work! %d done, keep going.", done)
@@ -211,7 +305,7 @@ server <- function(input, output, session) {
                     div(class = "eq-cell", div(class = "eq-num ok", done), div(class = "eq-lab", "Done")),
                     div(class = "eq-op", "="),
                     div(class = "eq-cell", div(class = "eq-num big", total - done), div(class = "eq-lab", "Left"))),
-                p(class = "hint", msg))),
+                p(class = "hint", msg), web_line)),
         div(class = paste0("tiles n", length(keys)), tiles))
   })
 
@@ -227,7 +321,11 @@ server <- function(input, output, session) {
                                              `data-input` = "filter", `data-value` = k,
                                              lab[[k]], span(class = "chip-n", n[[k]]))),
         if (!is.null(shelf())) tags$button(class = "chip shelf-chip on", `data-input` = "clear_shelf", `data-value` = "x",
-                                           "\U0001F5C2 ", if (shelf() == "Uncategorised") "No shelf" else cap(shelf()), " ×"))
+                                           "\U0001F5C2 ", if (shelf() == "Uncategorised") "No shelf" else cap(shelf()), " ×"),
+        if (!is.null(bd <- band())) tags$button(class = "chip shelf-chip on", `data-input` = "clear_band", `data-value` = "x",
+                                                "\U0001F4CA ", if (ds() == "text") "Chance " else "Alike ",
+                                                if (isTRUE(bd$first) && ds() == "numeric") sprintf("under %d%%", round(100 * bd$x1))
+                                                else sprintf("%d–%d%%", round(100 * bd$x0), round(100 * bd$x1)), " ×"))
   })
 
   output$food_list <- renderUI({
@@ -241,6 +339,8 @@ server <- function(input, output, session) {
                             ifelse(v$barcode, "same barcode", if (text) "chance same" else "alike")))))
     line2 <- ifelse(!is.na(v$decision), paste0('<span class="t-dec">', DECISION[v$decision], "</span>"),
                     paste0(esc(v$sub), ' · <span class="t-st">', vapply(v$status, function(s) STATUS[[s]]$label, ""), "</span>"))
+    line2 <- paste0(line2, ifelse(v$web, ' <span class="t-web" title="Nutrition values found online">\U0001F310 values found</span>', ""),
+                    ifelse(v$added, ' <span class="t-added" title="You added this food">added by you</span>', ""))
     HTML(paste0(sprintf(
       '<div class="fc-row s-%s%s" data-id="%s" role="button" tabindex="0"><span class="dot"></span><div class="txt"><div class="t1">%s</div><div class="t2">%s</div></div><div class="right">%s</div></div>',
       v$status, ifelse(is.na(v$decision), "", " done"), v$id, esc(v$title), line2, right), collapse = ""))
@@ -279,6 +379,7 @@ server <- function(input, output, session) {
     sc <- if (!is.null(C)) sim()$score[id, mid] else NA
     bc <- text && !is.null(C) && isTRUE(sim()$barcode[id, mid])
     e <- function(v) ifelse(is.na(v) | v == "", '<span class="hint">—</span>', esc(v))
+    n_like <- if (me$status == "info") 0 else sum(sim()$score[id, ] >= th, na.rm = TRUE)
 
     head <- div(class = "d-head",
                 span(class = paste0("badge-st s-", me$status), STATUS[[me$status]]$icon, " ", STATUS[[me$status]]$label),
@@ -312,7 +413,8 @@ server <- function(input, output, session) {
         if (me$status == "copy")
           div(class = "verdict v-copy",
               h3(if (text) "This food is probably already in the list" else "A food with the same numbers is already in the list"),
-              p("It looks like ", strong(me$best_title), "."),
+              p("It looks like ", strong(me$best_title),
+                if (n_like > 1) sprintf(" (and %d more food%s above the line)", n_like - 1, if (n_like > 2) "s" else ""), "."),
               meter,
               if (!text) p(class = "tipline", "\U0001F4A1 Careful: two different foods can have the same numbers. Check the package."))
         else
@@ -338,6 +440,36 @@ server <- function(input, output, session) {
           btn("new", "✨", "New food", "Add it to the list"),
           btn("wrong", "\U0001F5D1️", "Wrong", "Remove it")))
 
+    # why: the model is a sum of points per clue (glassbox), text file only
+    why_pts <- if (text && !is.null(C) && me$status != "info") {
+      if (bc) div(class = "whybox", h3("Why does the app think this?"),
+                  p(class = "why", "\U0001F3F7 They have the same barcode. That is the strongest clue: the app is sure it is the same food."))
+      else {
+        m <- match_points(MODEL, P, C); need <- points_needed(MODEL, th); tot <- sum(m$points)
+        # whole points that never contradict the verdict (e.g. never "74 of 74 -> looks new")
+        need_r <- ceiling(need)
+        tot_r <- if (tot >= need) max(round(tot), need_r) else min(round(tot), need_r - 1)
+        scale <- 100 / max(100, m$max)
+        cl <- m$clue
+        words <- c(
+          name  = if (cl[["name"]] >= .8) "The names look a lot alike" else if (cl[["name"]] >= .5) "The names look a bit alike" else "The names don't look alike",
+          brand = if (is.na(cl[["brand"]])) "One brand is missing, so we can't check it" else if (cl[["brand"]] >= .9) "Same brand" else if (cl[["brand"]] >= .7) "The brands look a bit alike" else "Different brand",
+          shelf = if (is.na(cl[["shelf"]])) "One food has no shelf yet" else if (cl[["shelf"]] == 1) "Same shelf" else "Different shelf")
+        ico <- c(name = "\U0001F524", brand = "\U0001F3F7", shelf = "\U0001F5C2")
+        segs <- paste0(sprintf('<span class="pts-seg p-%s" style="width:%.1f%%" title="%s: %d points"></span>',
+                               names(m$points), scale * pmax(0, m$points), names(m$points), round(m$points)), collapse = "")
+        div(class = "whybox", h3("Why does the app think this?"),
+            p(class = "hint", sprintf("The app gives points for every clue. With %d points or more, it calls the food a copy.", need_r)),
+            HTML(sprintf('<div class="pts-bar">%s<i class="pts-goal" style="left:%.1f%%" title="Needed to be a copy"></i></div>', segs, scale * need)),
+            tags$ul(class = "pts-list", lapply(names(m$points), function(k)
+              tags$li(span(class = paste0("pts-dot p-", k)), span(class = "pts-ico", ico[[k]]), span(class = "pts-word", words[[k]]),
+                      span(class = "pts-n", sprintf("+%d", round(m$points[[k]])))))),
+            div(class = paste("pts-total", if (tot >= need) "hi" else "lo"),
+                sprintf("Total %d points · needed %d → ", tot_r, need_r),
+                strong(if (tot >= need) "could be a copy" else "looks new")))
+      }
+    }
+
     # side by side
     compare <- if (!is.null(C) || !text) {
       if (text) {
@@ -345,17 +477,14 @@ server <- function(input, output, session) {
         name_s <- max(s(P$name_norm, C$name_norm), s(P$name_norm, C$remarks_norm), na.rm = TRUE)
         code_same <- if (!length(P$barcode_list[[1]]) || !length(C$barcode_list[[1]])) NA else as.numeric(any(P$barcode_list[[1]] %in% C$barcode_list[[1]]))
         cat_same <- if (any(c(P$cat_list[[1]], C$cat_list[[1]]) == "Uncategorised")) NA else as.numeric(any(P$cat_list[[1]] %in% C$cat_list[[1]]))
-        brand_s <- s(P$brand_norm, C$brand_norm, "jw")
+        brand_s <- if (is.na(P$brand_norm) || is.na(C$brand_norm)) NA else stringdist::stringsim(P$brand_norm, C$brand_norm, method = "jw", p = 0.1)
         rows <- list(
           c("Name", e(P$name), e(C$name), mark(name_s)),
           c("French name", e(P$remarks), e(C$remarks), mark(s(P$remarks_norm, C$remarks_norm))),
           c("Brand", e(P$brands), e(C$brands), mark(brand_s)),
           c("Barcode", e(P$barcode), e(C$barcode), mark(code_same)),
           c("Shelf", e(cap(P$categories)), e(cap(C$categories)), mark(cat_same)))
-        why <- if (bc) "They have the same barcode, so it is surely the same food."
-               else sprintf("The names %s, and %s.",
-                            if (name_s >= .8) "look a lot alike" else if (name_s >= .5) "look a bit alike" else "do not look alike",
-                            if (is.na(brand_s)) "we don't know one of the brands" else if (brand_s >= .9) "the brand is the same" else "the brand is different")
+        why <- NULL   # the "Why does the app think this?" points box explains it
       } else {
         fields <- c("energy", "protein", "fat", "saturated_fatty_acid", "carbohydrates", "sugar", "dietary_fiber", "salt_filled")
         close_n <- 0; both_n <- 0
@@ -384,7 +513,9 @@ server <- function(input, output, session) {
     others <- if (me$status != "info") {
       row <- sim()$score[id, ]; o <- order(-row)[1:5]
       div(class = "others", h3("Other foods that look alike"),
-          p(class = "hint", "Tap one to compare it instead."),
+          p(class = "hint", if (n_like == 0) "No food in the list is above the line." else
+                              sprintf("%d food%s in the list %s above the line (could be the same). ", n_like, if (n_like > 1) "s" else "", if (n_like > 1) "are" else "is"),
+            "Tap one to compare it instead."),
           div(class = "other-row", lapply(o, function(j) {
             oid <- names(row)[j]
             tags$button(class = paste0("other", if (identical(oid, mid)) " on" else ""),
@@ -397,7 +528,8 @@ server <- function(input, output, session) {
 
     # online values (text only)
     online <- if (text) {
-      w <- web(); res <- if (!is.null(w) && identical(w$id, id)) w$res else "none"
+      w <- web(); saved <- online()[[id]]
+      res <- if (!is.null(w) && identical(w$id, id)) w$res else if (!is.null(saved)) saved$res else "none"
       body <- if (identical(res, "none")) NULL
         else if (is.null(res)) p(class = "why", "\U0001F937 We found nothing online for this food. Type the values from the package.")
         else if (!is.null(res$error)) p(class = "why bad", "We could not reach the website. Is the internet on?")
@@ -407,7 +539,8 @@ server <- function(input, output, session) {
           unit <- ifelse(grepl("mg", v$nutrient), "", " g")
           div(class = "facts",
               div(class = "facts-head", div(div(class = "facts-name", res$product),
-                                            div(class = "hint", "Found by ", res$how, " · ", tags$a(href = res$url, target = "_blank", "see the source ↗"))),
+                                            div(class = "hint", "Found by ", res$how, if (!is.null(saved)) paste0(" on ", saved$time), " · ",
+                                                tags$a(href = res$url, target = "_blank", "see the source ↗"))),
                   div(class = "facts-kcal", span(fmt(kcal, 0)), "kcal")),
               HTML(macro_bar(list(carbohydrates = v$value[v$nutrient == NUTRIENTS[["carbohydrates"]]][1],
                                   fat = v$value[v$nutrient == NUTRIENTS[["fat"]]][1],
@@ -417,12 +550,14 @@ server <- function(input, output, session) {
         }
       div(class = "online", h3("Find its nutrition values online"),
           p(class = "hint", "We look on Open Food Facts: first with the barcode, then with the name and brand."),
-          tags$button(class = "btn-soft", `data-input` = "lookup", `data-value` = id, "\U0001F50E Look it up"),
+          if (!is.null(saved$res) && identical(res, saved$res)) p(class = "why ok", "\U0001F310 The app already looked this up for you. Here is what it found:"),
+          tags$button(class = "btn-soft", `data-input` = "lookup", `data-value` = id,
+                      if (is.null(saved)) "\U0001F50E Look it up" else "\U0001F504 Look it up again"),
           body)
     } else if (me$status == "new")
       p(class = "hint online", "Foods with only numbers have no name or barcode, so we can't look them up online.")
 
-    tagList(head, decided, tip, actions, compare, others, online)
+    tagList(head, decided, tip, actions, why_pts, compare, others, online)
   })
 
   # ---- shelves ----------------------------------------------------------
@@ -447,7 +582,7 @@ server <- function(input, output, session) {
 
   # ---- how sure is the app ---------------------------------------------
   output$howsure_lead <- renderUI({
-    p(class = "hint", "Every food to check is in one of these bars. ",
+    p(class = "hint", "Every food to check is in one of these bars. Tap a bar to see its foods in the list. ",
       span(class = "key k-copy", "Orange"), " = could be a copy. ",
       span(class = "key k-new", "Green"), " = looks new. ",
       "The dashed line moves when you change ", strong("How strict?"), " at the top.")
@@ -455,24 +590,34 @@ server <- function(input, output, session) {
   output$score_hist <- renderD3({
     b <- sim()$best; text <- ds() == "text"
     list(scores = I(b$best_score[b$comparable]), known = I(if (text) MODEL$known else numeric(0)),
-         threshold = threshold(), min_x = if (text) 0 else 0.6,
+         threshold = threshold(), min_x = if (text) 0 else 0.6, band = band()$x0,
          xlab = if (text) "Chance it is the same food as its best match →" else "How alike the numbers are →")
   })
   output$howsure <- renderUI({
     th <- threshold()
     if (ds() == "text") {
-      k <- MODEL$known; n <- length(k)
-      found <- sum(k >= th); old <- sum(MODEL$known_old >= 0.8)
+      pr <- model_proof(MODEL, th)
+      verdict <- if (pr$p < 0.05 && pr$b > pr$c) c("ok", "\u2705 Better than the old rule, and not by luck.")
+                 else if (pr$b > pr$c) c("maybe", "\U0001F937 A bit better than the old rule, but this could be luck.")
+                 else c("maybe", "\U0001F937 Not better than the old rule at this setting.")
       tagList(
         div(class = "proof",
-            div(class = "proof-cell good", div(class = "proof-num", sprintf("%d of %d", found, n)),
-                div(class = "proof-lab", "known copies found now")),
-            div(class = "proof-cell", div(class = "proof-num", sprintf("%d of %d", old, n)),
-                div(class = "proof-lab", "with our old fixed rule"))),
+            div(class = "proof-cell good", div(class = "proof-num", sprintf("%d of %d", pr$found, pr$n)),
+                div(class = "proof-lab", "known copies found now"),
+                div(class = "proof-ci", sprintf("95%% sure the real rate is %d–%d%%", round(100 * pr$lo), round(100 * pr$hi)))),
+            div(class = "proof-cell", div(class = "proof-num", sprintf("%d of %d", pr$old, pr$n)),
+                div(class = "proof-lab", "with our old fixed rule"),
+                div(class = "proof-ci", sprintf("%d%%", round(100 * pr$old / pr$n))))),
+        div(class = paste("fair", verdict[1]), strong(verdict[2]),
+            sprintf(" On the same %d pairs, the app found %d copies the old rule missed, and missed %d that the old rule found (exact McNemar test, %s).",
+                    pr$n, pr$b, pr$c, p_words(pr$p))),
+        p(class = "hint", sprintf("False alarms (foods called a copy that are not): %.1f%% now, %.1f%% with the old rule, out of %d pairs we know are different.",
+                                  100 * pr$fa, 100 * pr$fa_old, pr$n_neg)),
         p(class = "hint", sprintf(paste(
           "How do we know? %d pairs of approved foods share a barcode, so they are surely copies (the little lines under the chart).",
-          "The app learned from them how much the name, the brand and the shelf matter, and was tested on pairs it had not seen.",
-          "Easier = more copies found, but more false alarms. Stricter = fewer false alarms, but more copies slip through."), n)))
+          "The app learned from them how much the name, the brand and the shelf matter.",
+          "It was tested fairly: every pair got its score from a version of the app that never saw that pair (5-fold cross-validation).",
+          "Easier = more copies found, but more false alarms. Stricter = fewer false alarms, but more copies slip through."), pr$n)))
     } else {
       p(class = "hint", "These foods have only numbers, no name or barcode. Different foods can have the same numbers: 316 rows in this file have exactly the same numbers as another row. So the app can only give a hint here: always check the package.")
     }
@@ -490,6 +635,13 @@ server <- function(input, output, session) {
                    same_as = ifelse(is.na(x$match_id) | x$match_id == "", "", food_title(D, x$match_id, x$dataset[1])),
                    time = x$time, stringsAsFactors = FALSE)
       }))
+      # proposed values from the internet, for the new foods (text file)
+      if (!is.null(out)) {
+        o <- read_online(); keys <- c("energy", "protein", "fat", "carbohydrates", "sugar", "dietary_fiber", "salt")
+        for (k in keys) out[[paste0("online_", k)]] <- vapply(out$id, function(i) {
+          r <- o[[i]]$res; if (is.null(r)) NA_real_ else r$values$value[r$values$nutrient == NUTRIENTS[[k]]][1] }, numeric(1))
+        out$online_source <- vapply(out$id, function(i) o[[i]]$res$url %||% "", "")
+      }
       if (is.null(out)) out <- data.frame(file = character(), food = character(), id = character(),
                                           decision = character(), same_as = character(), time = character())
       utils::write.csv(out, file, row.names = FALSE)

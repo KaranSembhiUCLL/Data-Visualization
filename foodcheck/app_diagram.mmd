@@ -3,111 +3,149 @@
 flowchart LR
 
   subgraph UI_IN["UI inputs"]
-    I_dataset(["input$dataset<br/>text / numeric"])
-    I_threshold(["input$threshold"])
-    I_sort(["input$sort_by"])
-    I_topn(["input$top_n"])
-    I_nutrient(["input$nutrient"])
-    I_enrich(["input$enrich<br/>Auto-Enrich button"])
-    I_drag(["input$score_hist_threshold<br/>drag line in histogram"])
-    E_pending{{"input$pending_table_rows_selected"}}
-    E_match{{"input$match_table_rows_selected"}}
-    E_bar{{"input$category_bar_click"}}
+    I_dataset(["input$dataset<br/>Foods with a name / only numbers"])
+    I_strict(["input$strict<br/>How strict? easy / normal / strict"])
+    I_search(["input$search<br/>search box"])
+    E_pick{{"input$pick<br/>tap a food in the list"}}
+    E_match{{"input$pick_match<br/>tap another look-alike"}}
+    E_filter{{"input$filter<br/>tap a tile or chip"}}
+    E_shelf{{"input$shelf / input$clear_shelf<br/>tap a shelf bar"}}
+    E_band{{"input$score_hist_click / input$clear_band<br/>tap a bar in the D3 chart"}}
+    E_decide{{"input$decide / input$undo<br/>Same food · New food · Wrong"}}
+    E_lookup{{"input$lookup<br/>Look it up button"}}
+    E_add{{"input$add_open → input$add_go<br/>Add a food form (= a scan in the real app)"}}
   end
 
   subgraph SERVER["Server logic"]
     D_text[("text_food.xlsx")]
     D_num[("numeric_food.xlsx")]
-    D_web[("Nutrition web source<br/>(e.g. Open Food Facts API)")]
+    D_cache[("cache/*.rds<br/>MODEL (logistic regression)<br/>SIM (scores, once at start-up)")]
+    D_web[("Open Food Facts API")]
+    D_dec[("decisions.csv")]
+    D_added[("added_foods.csv<br/>foods typed in")]
+    D_online[("online_values.rds<br/>filled by fetch_online.R<br/>(background job at start-up)")]
 
-    R_db("db()<br/>active + pending of chosen dataset")
-    R_sim("similarity()<br/>pending × active scores<br/>expensive, once per dataset")
-    R_flag("flagged()<br/>duplicate / new per pending")
-    R_pend("pending_view()")
-    R_cat("category_stats()<br/>incl. Uncategorised")
-    R_cand("candidates()")
-    R_cmp("comparison()")
-    R_qual("quality_flags()")
-    R_web("web_values()<br/>eventReactive · text file only")
+    R_ds("ds() / db()<br/>chosen file, never merged")
+    R_sim("sim()<br/>new × approved scores")
+    R_th("threshold()<br/>score from which = copy")
+    R_search("search()<br/>debounce 250 ms")
+    R_foods("foods()<br/>status per food:<br/>copy / new / wrong / info + decision")
+    R_vis("visible()<br/>filter + shelf + bar + search")
+    R_online("online()<br/>reactivePoll on online_values.rds")
 
-    O_item[/"observeEvent:<br/>store pending row"/]
-    O_cand[/"observeEvent:<br/>store match row"/]
-    O_cat[/"observeEvent:<br/>store category click"/]
-    O_reset[/"observeEvent:<br/>reset selections + threshold"/]
-    O_drag[/"observeEvent:<br/>update slider"/]
+    O_reset[/"observeEvent(dataset):<br/>reset all selections"/]
+    O_pick[/"observeEvent(pick):<br/>select food, best match"/]
+    O_auto[/"observe:<br/>always a food on screen"/]
+    O_match[/"observeEvent(pick_match)"/]
+    O_filter[/"observeEvent(filter / shelf / band):<br/>toggle"/]
+    O_decide[/"observeEvent(decide / undo):<br/>save + go to next food"/]
+    O_lookup[/"observeEvent(lookup):<br/>text file only, saves result"/]
+    O_add[/"observeEvent(add_go):<br/>check new food vs approved foods,<br/>add to list, look it up online"/]
+    O_hello[/"observeEvent(once):<br/>welcome-back message"/]
 
-    S_item[["selected_item<br/>(reactiveVal)"]]
-    S_cand[["selected_candidate<br/>(reactiveVal)"]]
-    S_cat[["selected_category<br/>(reactiveVal)"]]
+    S_item[["sel_item"]]
+    S_match[["sel_match"]]
+    S_filt[["filt"]]
+    S_shelf[["shelf"]]
+    S_band[["band"]]
+    S_dec[["decisions"]]
+    S_web[["web"]]
+    S_ver[["data_ver"]]
   end
 
   subgraph UI_OUT["UI outputs"]
-    P_pend["output$pending_table · Q1"]
-    P_cmp["output$compare_table · Q2"]
-    P_web["output$enrich_table · Q3"]
-    P_cat["output$category_bar · Q4"]
-    P_count["output$status_counts · Q5"]
-    P_hist["output$score_hist (D3) · Q6"]
-    P_qual["output$quality_table · Q7"]
-    P_match["output$match_table · Q8"]
+    P_list["output$food_list + output$chips · Q1<br/>Which foods still need a check?"]
+    P_detail["output$detail · Q2 Q3 Q7 Q8<br/>tip, why (points), how many alike,<br/>side by side, look-alikes, online values"]
+    P_shelves["output$shelves · Q4<br/>Which shelves have the most to check?"]
+    P_summary["output$summary · Q5<br/>How far am I?"]
+    P_hist["output$score_hist (D3) + output$howsure · Q6<br/>How sure is the app?"]
+    P_dl["output$download · Q9<br/>What did I decide?"]
   end
 
-  D_text --> R_db
-  D_num --> R_db
-  I_dataset --> R_db
-  R_db --> R_sim
+  %% data and conductors
+  D_text --> R_ds
+  D_num --> R_ds
+  I_dataset --> R_ds
+  D_cache --> R_sim
+  D_added --> R_ds
+  S_ver --> R_ds
+  S_ver --> R_sim
+  R_ds --> R_sim
+  D_online --> R_online
+  R_online --> R_foods
+  I_dataset --> R_th
+  I_strict --> R_th
+  I_search --> R_search
+  R_ds --> R_foods
+  R_sim --> R_foods
+  R_th --> R_foods
+  S_dec --> R_foods
+  R_foods --> R_vis
+  S_filt --> R_vis
+  S_shelf --> R_vis
+  S_band --> R_vis
+  R_search --> R_vis
 
-  R_sim --> R_flag
-  I_threshold --> R_flag
-
-  R_flag --> R_pend
-  S_cat --> R_pend
-  R_pend --> P_pend
-
-  R_db --> R_cat
-  I_sort --> R_cat
-  R_cat --> P_cat
-
-  R_flag --> P_count
-
+  %% outputs
+  R_vis --> P_list
+  R_foods --> P_list
+  S_filt --> P_list
+  S_shelf --> P_list
+  S_band --> P_list
+  R_foods --> P_detail
+  S_item --> P_detail
+  S_match --> P_detail
+  S_web --> P_detail
+  R_online --> P_detail
+  R_online --> P_summary
+  R_online --> P_dl
+  R_th --> P_detail
+  D_cache --> P_detail
+  R_foods --> P_shelves
+  S_shelf --> P_shelves
+  R_foods --> P_summary
+  S_filt --> P_summary
   R_sim --> P_hist
-  I_threshold --> P_hist
+  R_th --> P_hist
+  S_band --> P_hist
+  D_cache --> P_hist
+  S_dec --> P_dl
 
-  R_sim --> R_cand
-  S_item --> R_cand
-  I_threshold --> R_cand
-  I_topn --> R_cand
-  R_cand --> P_match
-
-  R_db --> R_cmp
-  S_item --> R_cmp
-  S_cand --> R_cmp
-  R_cmp --> P_cmp
-
-  I_enrich -.->|trigger| R_web
-  S_item --> R_web
-  R_db --> R_web
-  D_web --> R_web
-  R_web --> P_web
-
-  D_num --> R_qual
-  I_nutrient --> R_qual
-  R_qual --> P_qual
-
-  E_pending -.->|trigger| O_item
-  O_item ==>|writes| S_item
-  O_item ==>|resets to best match| S_cand
-  R_flag --> O_item
-  E_match -.->|trigger| O_cand
-  O_cand ==>|writes| S_cand
-  E_bar -.->|trigger| O_cat
-  O_cat ==>|writes| S_cat
+  %% events -> observers -> state
   I_dataset -.->|trigger| O_reset
   O_reset ==>|writes| S_item
-  O_reset ==>|writes| S_cand
-  O_reset ==>|writes| S_cat
-  I_drag -.->|trigger| O_drag
-  O_drag ==>|updates| I_threshold
+  O_reset ==>|writes| S_filt
+  O_reset ==>|writes| S_shelf
+  O_reset ==>|writes| S_band
+  E_pick -.->|trigger| O_pick
+  O_pick ==>|writes| S_item
+  O_pick ==>|resets to best match| S_match
+  O_pick ==>|clears| S_web
+  R_vis --> O_auto
+  O_auto ==>|writes| S_item
+  E_match -.->|trigger| O_match
+  O_match ==>|writes| S_match
+  E_filter -.->|trigger| O_filter
+  E_shelf -.->|trigger| O_filter
+  E_band -.->|trigger| O_filter
+  O_filter ==>|writes| S_filt
+  O_filter ==>|writes| S_shelf
+  O_filter ==>|writes| S_band
+  E_decide -.->|trigger| O_decide
+  O_decide ==>|writes| S_dec
+  O_decide ==>|writes| D_dec
+  O_decide ==>|next food| S_item
+  D_dec --> S_dec
+  E_lookup -.->|trigger| O_lookup
+  D_web --> O_lookup
+  O_lookup ==>|writes| S_web
+  O_lookup ==>|saves| D_online
+  E_add -.->|trigger| O_add
+  O_add ==>|saves| D_added
+  O_add ==>|+1| S_ver
+  O_add ==>|selects| S_item
+  O_add ==>|saves| D_online
+  R_online --> O_hello
 
   classDef widget fill:#dbe8ff,stroke:#3b6fd8,color:#111
   classDef event fill:#ffe08a,stroke:#b8860b,color:#111
@@ -116,13 +154,13 @@ flowchart LR
   classDef state fill:#ffe0ea,stroke:#c2185b,color:#111
   classDef obs fill:#ece4ff,stroke:#7b4fd8,color:#111
   classDef out fill:#ffffff,stroke:#333,color:#111
-  class I_dataset,I_threshold,I_sort,I_topn,I_nutrient,I_enrich,I_drag widget
-  class E_pending,E_match,E_bar event
-  class D_text,D_num,D_web data
-  class R_db,R_sim,R_flag,R_pend,R_cat,R_cand,R_cmp,R_qual,R_web cond
-  class S_item,S_cand,S_cat state
-  class O_item,O_cand,O_cat,O_reset,O_drag obs
-  class P_pend,P_cmp,P_web,P_cat,P_count,P_hist,P_qual,P_match out
+  class I_dataset,I_strict,I_search widget
+  class E_pick,E_match,E_filter,E_shelf,E_band,E_decide,E_lookup,E_add event
+  class D_text,D_num,D_cache,D_web,D_dec,D_added,D_online data
+  class R_ds,R_sim,R_th,R_search,R_foods,R_vis,R_online cond
+  class S_item,S_match,S_filt,S_shelf,S_band,S_dec,S_web,S_ver state
+  class O_reset,O_pick,O_auto,O_match,O_filter,O_decide,O_lookup,O_add,O_hello obs
+  class P_list,P_detail,P_shelves,P_summary,P_hist,P_dl out
   style UI_IN fill:#fdf0ff,stroke:#e08ae0
   style SERVER fill:#effdfb,stroke:#7fd6c8
   style UI_OUT fill:#fff6ec,stroke:#f0b27a
