@@ -19,7 +19,7 @@ flowchart LR
   subgraph SERVER["Server logic"]
     D_text[("text_food.xlsx")]
     D_num[("numeric_food.xlsx")]
-    D_cache[("cache/*.rds<br/>MODEL (logistic regression)<br/>SIM (scores, once at start-up)")]
+    D_cache[("cache/*.rds<br/>MODEL (logistic regression)<br/>SIM (scores, once at start-up)<br/>SHELF (guessed shelves, k-NN + test)<br/>NUM_TRADEOFF (numeric test copies)")]
     D_web[("Open Food Facts API")]
     D_dec[("decisions.csv")]
     D_added[("added_foods.csv<br/>foods typed in")]
@@ -32,6 +32,8 @@ flowchart LR
     R_foods("foods()<br/>status per food:<br/>copy / new / wrong / info + decision")
     R_vis("visible()<br/>filter + shelf + bar + search")
     R_online("online()<br/>reactivePoll on online_values.rds")
+    R_guess("guesses()<br/>guessed shelf for foods without one")
+    R_checks("checks()<br/>is the barcode real? (text file)")
 
     O_reset[/"observeEvent(dataset):<br/>reset all selections"/]
     O_pick[/"observeEvent(pick):<br/>select food, best match"/]
@@ -55,10 +57,10 @@ flowchart LR
 
   subgraph UI_OUT["UI outputs"]
     P_list["output$food_list + output$chips · Q1<br/>Which foods still need a check?"]
-    P_detail["output$detail · Q2 Q3 Q7 Q8<br/>tip, why (points), how many alike,<br/>side by side, look-alikes, online values"]
-    P_shelves["output$shelves · Q4<br/>Which shelves have the most to check?"]
+    P_detail["output$detail · Q2 Q3 Q4 Q7 Q8<br/>tip, barcode check, why (points), how many alike,<br/>side by side + guessed shelf, look-alikes, online values"]
+    P_shelves["output$shelves · Q4<br/>Which shelves have the most to check?<br/>(guessed shelves striped)"]
     P_summary["output$summary · Q5<br/>How far am I?"]
-    P_hist["output$score_hist (D3) + output$howsure · Q6<br/>How sure is the app?"]
+    P_hist["output$score_hist (D3) + output$howsure · Q2 Q6<br/>How sure is the app? Are there many look-alikes?<br/>trade-off for both files"]
     P_dl["output$download · Q9<br/>What did I decide?"]
   end
 
@@ -85,8 +87,19 @@ flowchart LR
   S_shelf --> R_vis
   S_band --> R_vis
   R_search --> R_vis
+  D_cache --> R_guess
+  R_ds --> R_guess
+  S_ver --> R_guess
+  R_guess --> R_vis
+  R_ds --> R_checks
+  S_ver --> R_checks
+  R_checks --> R_foods
 
   %% outputs
+  R_guess --> P_shelves
+  R_guess --> P_detail
+  R_guess --> P_dl
+  R_checks --> P_detail
   R_vis --> P_list
   R_foods --> P_list
   S_filt --> P_list
@@ -157,7 +170,7 @@ flowchart LR
   class I_dataset,I_strict,I_search widget
   class E_pick,E_match,E_filter,E_shelf,E_band,E_decide,E_lookup,E_add event
   class D_text,D_num,D_cache,D_web,D_dec,D_added,D_online data
-  class R_ds,R_sim,R_th,R_search,R_foods,R_vis,R_online cond
+  class R_ds,R_sim,R_th,R_search,R_foods,R_vis,R_online,R_guess,R_checks cond
   class S_item,S_match,S_filt,S_shelf,S_band,S_dec,S_web,S_ver state
   class O_reset,O_pick,O_auto,O_match,O_filter,O_decide,O_lookup,O_add,O_hello obs
   class P_list,P_detail,P_shelves,P_summary,P_hist,P_dl out
