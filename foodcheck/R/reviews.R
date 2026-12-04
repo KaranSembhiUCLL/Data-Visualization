@@ -79,6 +79,45 @@ queue_data <- function(original, dataset, events) {
   d[!is.na(d$active), ]
 }
 
+# Everything done in the app (both datasets), newest first: one row per saved event.
+HISTORY_ACTIONS <- c(submission = "Added submission", fill = "Filled in a field", enrichment = "Looked up online",
+                     duplicate = "Linked as copy", new = "Accepted as new", reject = "Rejected")
+work_history <- function(store, originals) {
+  empty <- data.frame(time = as.POSIXct(character()), dataset = character(), product = character(), id = character(),
+                      action = character(), details = character(), stringsAsFactors = FALSE)
+  rows <- list()
+  for (ds in names(originals)) {
+    kinds <- c("submission", "fill", "review", "enrichment")
+    paths <- c(unlist(lapply(kinds[1:3], function(k) event_files(store, ds, k))),
+               list.files(file.path(store, ds, "enrichment"), pattern = "\\.rds$", full.names = TRUE, recursive = TRUE))
+    if (!length(paths)) next
+    events <- lapply(paths, readRDS)
+    d <- originals[[ds]]
+    subs <- Filter(function(e) e$kind == "submission", events)
+    labels <- setNames(d$label, d$id)
+    for (e in subs) labels[e$item] <- e$value$label %||% e$item
+    title <- function(id) if (is.null(id) || is.na(id)) "" else unname(labels[id] %|NA|% id)
+    for (e in events) {
+      v <- e$value
+      key <- if (e$kind == "review") v$outcome else e$kind
+      details <- switch(key,
+        duplicate = paste("Same as:", title(v$candidate)),
+        reject = paste("Reason:", v$reason %||% ""),
+        new = if (!is.null(v$source) && !is.na(v$source)) paste("Source:", v$source) else "",
+        fill = sprintf("%s = %s", v$field, v$value),
+        enrichment = if (is.list(v) && !is.null(v$url)) paste("Source:", v$url) else "",
+        "")
+      rows[[length(rows) + 1L]] <- data.frame(time = e$date, dataset = DATASET_LABELS[[ds]], product = title(e$item),
+        id = e$item, action = unname(HISTORY_ACTIONS[key] %|NA|% key), details = details, stringsAsFactors = FALSE)
+    }
+  }
+  if (!length(rows)) return(empty)
+  out <- do.call(rbind, rows)
+  out[order(out$time, decreasing = TRUE), , drop = FALSE]
+}
+DATASET_LABELS <- c(text = "Product details", numeric = "Nutrient profiles")
+`%|NA|%` <- function(x, y) if (length(x) == 0 || is.na(x)) y else x
+
 submitted_row <- function(original, dataset, values, category) {
   row <- original[NA_integer_, , drop = FALSE]
   row[, names(values)] <- as.list(values)

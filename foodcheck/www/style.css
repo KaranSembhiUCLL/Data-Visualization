@@ -603,3 +603,6 @@ html.review-open { overflow: hidden; }
 .review-notice:has(.signal.invalid) { background: var(--invalid-bg); border-inline-start-color: var(--invalid); }
 .review-notice:has(.signal.match) { background: var(--match-bg); border-inline-start-color: var(--match); }
 .review-notice:has(.signal.verify) { background: var(--verify-bg); border-inline-start-color: var(--bar-flagged); }
+
+.history-summary { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: baseline; margin: 0 0 10px; color: #334365; }
+
