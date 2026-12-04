@@ -269,7 +269,8 @@ foodcheck_ui <- function() {
       div(class = "workspace-controls",
         selectInput("dataset", "Dataset", c("Product details" = "text", "Nutrient profiles" = "numeric"),
           selected = DEFAULT_DATASET),
-        actionButton("intake", "Add submission", class = "btn-outline-light"))
+        actionButton("intake", "Add submission", class = "btn-outline-light"),
+        downloadButton("download_work", "Download my work", class = "btn-outline-light"))
     )),
     tags$main(id = "workspace", class = "shell workspace", tabindex = "-1",
       tabsetPanel(id = "section", selected = "inbox",
@@ -295,7 +296,13 @@ foodcheck_ui <- function() {
               p(class = "hint", "Click a row to open the product."),
               DTOutput("text_quality_table"))
           )
-        )
+        ),
+        tabPanel("History", value = "history",
+          screen_heading("History", "Everything done so far, in both datasets, newest first."),
+          dashboard_panel("history", "What has been done?",
+            uiOutput("history_summary", `aria-live` = "polite"),
+            p(class = "hint", "\"Download my work\" (top right) saves this list as a CSV file."),
+            DTOutput("history_table")))
       )
     ),
     review_panel()

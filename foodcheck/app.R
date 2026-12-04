@@ -1309,6 +1309,37 @@ server <- function(input, output, session) {
       updateSelectInput(session, "queue_filter", selected = "all")
     }
   })
+
+  # ---- History and "Download my work" -------------------------------------
+  history <- reactive({
+    refresh()
+    queue_events()
+    proposal_tick()
+    work_history(store, DATA)
+  })
+  output$history_summary <- renderUI({
+    h <- history()
+    if (!nrow(h)) return(p(class = "hint", "Nothing has been done yet. Decisions you save will appear here."))
+    counts <- table(factor(h$action, levels = unique(c(HISTORY_ACTIONS, h$action))))
+    counts <- counts[counts > 0]
+    div(class = "history-summary",
+      tags$strong(sprintf("%d %s", nrow(h), if (nrow(h) == 1) "action" else "actions")),
+      span(paste(sprintf("%s: %d", names(counts), as.integer(counts)), collapse = " · ")))
+  })
+  output$history_table <- renderDT({
+    h <- history()
+    h$time <- format(h$time, "%Y-%m-%d %H:%M")
+    names(h) <- c("When", "Dataset", "Product", "ID", "Action", "Details")
+    datatable(h, rownames = FALSE, selection = "none",
+      options = list(pageLength = 15, order = list(list(0, "desc")), language = list(emptyTable = "Nothing has been done yet.")))
+  })
+  output$download_work <- downloadHandler(
+    filename = function() paste0("foodcheck-my-work-", format(Sys.time(), "%Y-%m-%d"), ".csv"),
+    content = function(file) {
+      h <- history()
+      h$time <- format(h$time, "%Y-%m-%d %H:%M:%S")
+      utils::write.csv(h, file, row.names = FALSE, fileEncoding = "UTF-8")
+    })
 }
 
 na_if_blank <- function(value) {
