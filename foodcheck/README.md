@@ -28,8 +28,9 @@ in `online_values.rds`. The next time the dietitian opens the app, the values ar
 
 ## Tests
 
-- `Rscript tests/test_app.R` – 59 checks of the server logic without a browser: data and model, every filter,
-  the detail of every one of the 306 foods, deciding/undo/download, adding a food and the online values.
+- `Rscript tests/test_app.R` – 80 checks of the server logic without a browser: data and model, every filter,
+  the detail of every one of the 306 foods, deciding/undo/download, adding a food, the online values,
+  the guessed shelves, the barcode checks and the numeric trade-off.
   Your `decisions.csv` and `added_foods.csv` are put back afterwards.
 - `tests/ui_test.mjs` – 28 clicks in a real (headless) Chrome, also catches JavaScript errors. How to run it is at the top of the file.
 
@@ -40,12 +41,12 @@ Every output answers one question of the dietitian (see `app_diagram.mmd`):
 | Q | Question | Where |
 |---|---|---|
 | Q1 | Which foods still need a check? | list + chips (`output$food_list`, `output$chips`) |
-| Q2 | Is this food a copy of one we already have? Are there many? | coloured tip box, "Why does the app think this?", "N foods are above the line" (`output$detail`) |
+| Q2 | Is this food a copy of one we already have? Are there many? | coloured tip box, "Why does the app think this?", "N foods are above the line" (`output$detail`); for all foods at once: "Are there many look-alikes?" (`output$howsure`) |
 | Q3 | What are its nutrition values? | found online in the background, with a link to the source (`output$detail`, 🌐 in the list) |
-| Q4 | Which shelves (categories) have the most to check? | clickable shelf bars (`output$shelves`) |
+| Q4 | Which shelves (categories) have the most to check? | clickable shelf bars; foods without a shelf get a guessed one, striped (`output$shelves`, "App's guess" in `output$detail`) |
 | Q5 | How far am I? | progress ring + tiles (`output$summary`) |
-| Q6 | How sure is the app, and can I trust it? | D3 histogram + statistics (`output$score_hist`, `output$howsure`) |
-| Q7 | Are the numbers even possible? | "Numbers look wrong" tip (`output$detail`) |
+| Q6 | How sure is the app, and can I trust it? | D3 histogram + statistics, for both files (`output$score_hist`, `output$howsure`) |
+| Q7 | Are the numbers even possible? Is the barcode real? | "Numbers look wrong" tip; "Check the details" for barcodes and test entries, ⚠️ in the list (`output$detail`) |
 | Q8 | Which other foods look alike? | look-alikes under the comparison (`output$detail`) |
 | Q9 | What did I decide? | "Download my work" (`output$download`) |
 
@@ -71,6 +72,9 @@ it joins the list (saved in `added_foods.csv`), and for foods with a name the ap
 | `R/enrich.R` | Open Food Facts lookup (Q3) |
 | `R/helpers.R` | Words, decisions file, cache, points explanation and statistics |
 | `R/added.R` | Adding a new food, and saving/reading the online values |
+| `R/shelf_guess.R` | Guesses a shelf for new foods without one (k-nearest neighbours), and tests how well that works |
+| `R/tradeoff.R` | Test copies for the numeric file: copies found and false alarms per "How strict?" |
+| `R/barcode.R` | Is the barcode real? Check digit (EAN/UPC), letters, length, GS1 codes, test entries |
 | `fetch_online.R` | Background job: looks up all new foods online |
 | `www/charts.js` | The D3 histogram (Q6), clickable |
 | `www/app.js` | Clicks on the list and buttons → Shiny inputs |
@@ -109,16 +113,73 @@ Both rules are tested on the **same 117 known copies**, so we use a paired test 
 
 | How strict? | Copies found (95% CI) | Old rule (0.8) | Found only by new / only by old | McNemar p | False alarms new vs old |
 |---|---|---|---|---|---|
-| Easy (0.20) | 87 / 117 (66–82%) | 43 / 117 | 45 / 1 | < 0.001 | 12.9% vs 5.8% |
+| Easy (0.20) | 87 / 117 (65–82%) | 43 / 117 | 45 / 1 | < 0.001 | 12.9% vs 5.8% |
 | **Normal (0.35)** | **65 / 117 (46–65%)** | 43 / 117 | 24 / 2 | **< 0.001** | **5.0% vs 5.8%** |
-| Strict (0.50) | 41 / 117 (27–44%) | 43 / 117 | 2 / 4 | 0.69 | 1.5% vs 5.8% |
+| Strict (0.50) | 41 / 117 (26–44%) | 43 / 117 | 2 / 4 | 0.69 | 1.5% vs 5.8% |
 
 At the default setting the model finds **22 more known copies with fewer false alarms**, and this is very unlikely to be luck.
 On Strict it is *not* better at finding copies (p = 0.69); the app says so honestly.
 We only test one pre-chosen comparison per setting, so we avoid multiple testing on many thresholds.
 
+**Numeric file: both sides of "How strict?"** (`R/tradeoff.R`, shown live under the histogram)
+This file has no names or barcodes, so there are no known copies. We make **300 test copies**: approved foods typed in
+again, with every number up to ±5% off and then rounded the way an EU label rounds it (whole kcal; ≥ 10 g to 1 g, smaller
+values to 0.1 g; salt to 0.01 g). A copy is *found* when it scores at or above the line against its original.
+A **false alarm** is one of 300 other approved foods whose best look-alike among the other approved foods is at or above the line.
+
+| How strict? | Test copies found (95% CI) | False alarms |
+|---|---|---|
+| Easy (0.90) | 265 / 300 (84–92%) | 69% |
+| **Normal (0.95)** | **246 / 300 (77–86%)** | **29%** |
+| Strict (0.98) | 88 / 300 (24–35%) | 16% |
+
+The false alarms are an upper bound: 316 rows share exactly the same numbers with another row, and some of them are
+real copies. But it also shows the limit of this file: many different foods have almost the same numbers, so the app
+can only give a hint and always says "check the package". Normal keeps 82% of the copies with far fewer false alarms than Easy.
+
+## Guessing the shelf (`R/shelf_guess.R`)
+
+122 of 152 new text foods and 122 of 154 numeric foods have **no shelf** (category). The app guesses one, separately for each file,
+with a **k-nearest-neighbour classifier** (k = 5):
+- *text file*: the 5 approved foods with the most alike **name** (the same 3-gram similarity as the copy model, Dutch and French name);
+- *numeric file*: the 5 approved foods with the most alike **numbers** (the same score as for copies).
+
+The 5 look-alikes vote for their shelf, and a closer look-alike counts more. The app only shows a guess when at least 60% of the vote agrees,
+and always as a guess ("App's guess", striped in the shelf bars). The dietitian decides; the guess is also in "Download my work".
+The guess is **not** used by the copy model: it comes from the name, so the name would count twice.
+
+**Tested** on 400 approved foods (their shelf is known). A food's own copies may not vote (same barcode, or exactly the same numbers),
+otherwise the test would be too easy.
+
+| File | Gets a guess | Right when it guesses | Always guessing the biggest shelf |
+|---|---|---|---|
+| Text (from the name) | 316 / 400 (79%) | **283 / 316 (90%)** | 29% |
+| Numeric (from the numbers) | 349 / 400 (87%) | **306 / 349 (88%)** | 27% |
+
+Result in the app: 87 of the 122 text foods and 82 of the 122 numeric foods without a shelf get a guess, so the shelf chart (Q4)
+is no longer mostly "no shelf".
+
+## Is the barcode real? (`R/barcode.R`)
+
+Every EAN/UPC barcode ends with a **check digit** (weights 3, 1, 3, 1, … from the right; the sum must end on 0).
+A wrong check digit means the barcode was scanned or typed wrong. The app also flags letters or signs in a barcode,
+an unusual length (real barcodes have 8, 12, 13 or 14 digits), GS1 codes with extra data (it shows the real barcode inside),
+and names that look like a test entry (then the app's tip is "Wrong"). In the new text foods it finds 5:
+a wrong check digit (`44227437`), two codes with letters (`9115-NV15`, `X001PNEIJX`), a GS1 code with a date and batch, and a test entry.
+
+## Completing missing values in the numeric file (assignment 3.2)
+
+These foods have no name or barcode, so they can't be looked up online. 68 of the 154 new foods miss at least one
+nutrient a label must have. We investigated calculating a missing **energy** value from protein, fat and carbs
+(4 / 9 / 4 kcal per gram, 2 for fibre; the same formula that flags "Numbers look wrong"). The formula is accurate:
+median error 1 kcal on 9,650 approved foods, within 10% (or 15 kcal) for 96% of them. But all 11 new foods without
+energy also miss protein, fat or carbs, so it would not complete a single food. Taking the values of a look-alike would
+invent numbers for a food that is *not* a copy. So the app does not fill them in: for a copy, "Same food" takes the values of
+its match; for a new food, the dietitian types them from the package.
+
 ## Findings that shaped the design
-- 122 of 152 new text products (and 122 of 154 numeric ones) have **no category**. Q4 shows this as a separate line rather than as one huge bar.
+- 122 of 152 new text products (and 122 of 154 numeric ones) have **no category**. Q4 shows this as a separate line rather than as one huge bar,
+  and the app guesses a shelf for most of them (about 9 out of 10 guesses are right).
 - 11 new text products share a barcode with an approved product, so they are near-certain copies.
 - Names alone miss many copies: with the old fixed rule only 37% of the known copies were found.
 - About 3,100 text rows had broken accents (`NestlÃ©` instead of `Nestlé`). They are repaired when the data is loaded.
@@ -128,6 +189,8 @@ We only test one pre-chosen comparison per setting, so we avoid multiple testing
 - A food that the dietitian approves as "New food" is not yet used as a comparison for the other new foods. In the real app it would become `active = 1`, and the scores would be computed again.
 - Online values are a proposal: Open Food Facts is filled in by volunteers, so the dietitian always checks them (the link to the source is shown).
 - The numeric file has no name or barcode, so its foods cannot be looked up online.
+- The guessed shelf is a proposal and is not saved as the food's shelf; it is only in the download. It is also not used by the copy model.
+- The numeric trade-off uses test copies that we made ourselves (±5%, label rounding). Real re-entered foods may differ in other ways.
 
 ## Design choices (from the feedback and the lessons)
 - **One dashboard, no tabs, no Q-codes on screen.** It is made for a dietitian, not a developer. The Q-numbers live in the diagram and in this README.

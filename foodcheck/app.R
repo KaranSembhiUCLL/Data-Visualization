@@ -27,6 +27,12 @@ SIM <- list(
   })
 )
 dimnames(SIM$text$barcode) <- dimnames(SIM$text$score)
+# guessed shelves for new foods without one + how well that works (R/shelf_guess.R)
+SHELF <- cached("shelf_guess", c("data/text_food.xlsx", "data/numeric_food.xlsx", "R/shelf_guess.R", "R/similarity.R", "R/clean.R"),
+                build_shelf_guess(DATA, SIM))
+# test copies for "How strict?" in the numeric file (R/tradeoff.R)
+NUM_TRADEOFF <- cached("numeric_tradeoff", c("data/numeric_food.xlsx", "R/tradeoff.R", "R/similarity.R", "R/clean.R"),
+                       tradeoff_numeric(DATA$numeric))
 QUALITY <- quality_issues(DATA$numeric)
 WRONG_IDS <- unique(QUALITY$id[QUALITY$severity %in% c("Impossible", "Suspicious")])
 DATASET_NAME <- c(text = "Foods with a name", numeric = "Foods with only numbers")
@@ -100,6 +106,15 @@ server <- function(input, output, session) {
                             read_online)
   threshold <- reactive(STRICTNESS[[ds()]][[input$strict %||% "normal"]])
   search    <- debounce(reactive(tolower(trimws(input$search %||% ""))), 250)
+  guesses   <- reactive({ data_ver(); shelf_guesses(ds()) })            # guessed shelves (R/shelf_guess.R)
+  checks    <- reactive({ data_ver(); if (ds() == "text") text_checks(DATA$text[DATA$text$active == 0, ]) })  # R/barcode.R
+  # the shelves of foods: the real ones, plus the app's guess when a food has no shelf yet
+  shelves_of <- function(ids) {
+    cl <- db()$cat_list[match(ids, db()$id)]
+    g <- guesses(); i <- match(ids, g$id)
+    add <- ifelse(g$show[i] %in% TRUE, g$guess[i], NA_character_)
+    mapply(function(c, a) if (is.na(a)) c else c(c, a), cl, add, SIMPLIFY = FALSE, USE.NAMES = FALSE)
+  }
 
   decisions <- reactiveVal(load_decisions())
   sel_item  <- reactiveVal(NULL)   # the food we are looking at
@@ -128,6 +143,10 @@ server <- function(input, output, session) {
     f$best_title <- ifelse(is.na(f$best_id), NA, food_title(d, f$best_id, ds()))
     f$web <- ds() == "text" & f$id %in% online_found(online())
     added <- load_added(); f$added <- f$id %in% (if (is.null(added)) character(0) else added$id)
+    ck <- checks()
+    f$warn <- if (is.null(ck) || !nrow(ck)) NA_character_
+              else ifelse(f$id %in% ck$id[ck$kind == "test"], "test entry?",
+                   ifelse(f$id %in% ck$id, "barcode?", NA_character_))
     rank <- c(wrong = 1, copy = 2, new = 3, info = 4)[f$status]
     f[order(rank, -ifelse(is.na(f$score), 0, f$score)), ]
   })
@@ -138,7 +157,7 @@ server <- function(input, output, session) {
          else if (k == "todo") f[is.na(f$decision), ]
          else f[is.na(f$decision) & f$status == k, ]
     if (!is.null(shelf())) {
-      d <- db(); cl <- d$cat_list[match(f$id, d$id)]
+      cl <- shelves_of(f$id)      # a guessed shelf counts too (striped in the shelf bars)
       f <- f[vapply(cl, function(c) shelf() %in% c, logical(1)), ]
     }
     if (!is.null(bd <- band())) {
@@ -267,9 +286,12 @@ server <- function(input, output, session) {
 
   # ---- welcome back: what the app found online since last time ----------
   observeEvent(TRUE, once = TRUE, {
-    n <- length(intersect(online_found(online()), DATA$text$id[DATA$text$active == 0]))
-    if (n > 0) showNotification(sprintf("\U0001F310 Welcome back! The app found nutrition values online for %d new foods. Look for the \U0001F310 sign in the list.", n),
-                                duration = 8, type = "message")
+    req(ds() == "text")
+    # same count as the line in the top card: new foods still to check (copies take the values of their match)
+    f <- foods(); todo_new <- f$id[f$status == "new" & is.na(f$decision)]
+    n <- sum(todo_new %in% online_found(online()))
+    if (n > 0) showNotification(sprintf("\U0001F310 Welcome back! The app found nutrition values online for %d of the %d new foods. Look for the \U0001F310 sign in the list.",
+                                        n, length(todo_new)), duration = 8, type = "message")
   })
 
   # ---- top card: progress ring + tiles ----------------------------------
@@ -340,7 +362,8 @@ server <- function(input, output, session) {
     line2 <- ifelse(!is.na(v$decision), paste0('<span class="t-dec">', DECISION[v$decision], "</span>"),
                     paste0(esc(v$sub), ' · <span class="t-st">', vapply(v$status, function(s) STATUS[[s]]$label, ""), "</span>"))
     line2 <- paste0(line2, ifelse(v$web, ' <span class="t-web" title="Nutrition values found online">\U0001F310 values found</span>', ""),
-                    ifelse(v$added, ' <span class="t-added" title="You added this food">added by you</span>', ""))
+                    ifelse(v$added, ' <span class="t-added" title="You added this food">added by you</span>', ""),
+                    ifelse(is.na(v$warn), "", paste0(' <span class="t-warn" title="Check the details of this food">⚠️ ', v$warn, "</span>")))
     HTML(paste0(sprintf(
       '<div class="fc-row s-%s%s" data-id="%s" role="button" tabindex="0"><span class="dot"></span><div class="txt"><div class="t1">%s</div><div class="t2">%s</div></div><div class="right">%s</div></div>',
       v$status, ifelse(is.na(v$decision), "", " done"), v$id, esc(v$title), line2, right), collapse = ""))
@@ -423,8 +446,27 @@ server <- function(input, output, session) {
               meter)
       })
 
+    # does the barcode look real? (text file, R/barcode.R)
+    ck <- if (text) { k <- checks(); k[k$id == id, , drop = FALSE] }
+    is_test <- !is.null(ck) && any(ck$kind == "test")
+    check_box <- if (!is.null(ck) && nrow(ck))
+      div(class = "checks", h3("Check the details"),
+          lapply(seq_len(nrow(ck)), function(i)
+            p(class = paste("why", if (ck$level[i] == "bad") "bad"), if (ck$level[i] == "bad") "⚠️ " else "\U0001F50E ", ck$text[i])),
+          p(class = "hint tipline", if (is_test) "\U0001F4A1 Tip: remove it." else "\U0001F4A1 Tip: check the barcode on the package before you decide."))
+
+    # the app's guess for its shelf, when it has none (R/shelf_guess.R)
+    guess_cell <- function(cell) {
+      g <- guesses(); i <- match(id, g$id)
+      if (is.na(i)) return(cell)
+      if (is.na(g$guess[i])) return(paste0(cell, '<div class="guess none">The app can\'t guess its shelf: there is not enough to compare it with.</div>'))
+      if (!g$show[i]) return(paste0(cell, '<div class="guess none">The app can\'t guess its shelf: its look-alikes are on different shelves.</div>'))
+      paste0(cell, sprintf('<div class="guess">\U0001F5C2 App\'s guess: <b>%s</b><span class="hint"> · %d of its %d closest look-alikes (by %s)</span></div>',
+                           esc(cap(g$guess[i])), g$n_same[i], GUESS_K, if (text) "name" else "numbers"))
+    }
+
     # the three big buttons
-    sugg <- me$status
+    sugg <- if (is_test) "wrong" else me$status
     btn <- function(k, ico, big, small, disabled = FALSE) {
       b <- tags$button(class = paste0("act a-", k, if (sugg == k) " suggested" else "", if (identical(me$decision, k)) " chosen" else ""),
                        `data-input` = "decide", `data-value` = k,
@@ -483,7 +525,7 @@ server <- function(input, output, session) {
           c("French name", e(P$remarks), e(C$remarks), mark(s(P$remarks_norm, C$remarks_norm))),
           c("Brand", e(P$brands), e(C$brands), mark(brand_s)),
           c("Barcode", e(P$barcode), e(C$barcode), mark(code_same)),
-          c("Shelf", e(cap(P$categories)), e(cap(C$categories)), mark(cat_same)))
+          c("Shelf", guess_cell(e(cap(P$categories))), e(cap(C$categories)), mark(cat_same)))
         why <- NULL   # the "Why does the app think this?" points box explains it
       } else {
         fields <- c("energy", "protein", "fat", "saturated_fatty_acid", "carbohydrates", "sugar", "dietary_fiber", "salt_filled")
@@ -495,7 +537,7 @@ server <- function(input, output, session) {
           lab <- if (fl == "salt_filled") "Salt (g)" else if (fl == "energy") "Energy (kcal)" else paste(NUTRIENTS[[fl]], "(g)")
           c(lab, fmt(a), fmt(b), mark(cl))
         })
-        rows <- c(list(c("Shelf", e(cap(P$categories)), if (is.null(C)) "" else e(cap(C$categories)), "<td></td>"),
+        rows <- c(list(c("Shelf", guess_cell(e(cap(P$categories))), if (is.null(C)) "" else e(cap(C$categories)), "<td></td>"),
                        c("Calories from", macro_bar(P), if (is.null(C)) "" else macro_bar(C), "<td></td>")), rows)
         why <- if (is.null(C)) NULL else sprintf("%d of the %d numbers they both have are (almost) the same.", close_n, both_n)
       }
@@ -557,27 +599,48 @@ server <- function(input, output, session) {
     } else if (me$status == "new")
       p(class = "hint online", "Foods with only numbers have no name or barcode, so we can't look them up online.")
 
-    tagList(head, decided, tip, actions, why_pts, compare, others, online)
+    tagList(head, decided, tip, check_box, actions, why_pts, compare, others, online)
   })
 
   # ---- shelves ----------------------------------------------------------
   output$shelves <- renderUI({
     f <- foods(); todo <- f[is.na(f$decision), ]; d <- db()
-    cl <- unlist(d$cat_list[match(todo$id, d$id)])
+    cl <- d$cat_list[match(todo$id, d$id)]
     if (!length(cl)) return(p(class = "hint", "Nothing left to check."))
-    tab <- sort(table(cl), decreasing = TRUE)
-    unc <- if ("Uncategorised" %in% names(tab)) tab[["Uncategorised"]] else 0
-    tab <- head(tab[names(tab) != "Uncategorised"], 8)
-    mx <- max(c(tab, 1))
+    real <- unlist(cl); real <- real[real != "Uncategorised"]
+    g <- guesses(); i <- match(todo$id, g$id)
+    guessed <- g$guess[i][g$show[i] %in% TRUE]                  # foods without a shelf, guessed by the app
+    unc <- sum(vapply(cl, function(c) "Uncategorised" %in% c, logical(1)))
+    keys <- union(names(table(real)), names(table(guessed)))
+    n_real  <- vapply(keys, function(k) sum(real == k), 0L)
+    n_guess <- vapply(keys, function(k) sum(guessed == k), 0L)
+    top <- head(order(-(n_real + n_guess)), 8)
+    mx <- max(c(n_real + n_guess, 1))
+    tst <- SHELF$test[[ds()]]
     tagList(
-      if (length(tab)) div(class = "shelves", lapply(names(tab), function(k)
+      if (length(guessed)) div(class = "shelf-key",
+                               span(class = "sk sk-real"), "shelf in the data",
+                               span(class = "sk sk-guess"), "shelf guessed by the app"),
+      if (length(top)) div(class = "shelves", lapply(top, function(j) {
+        k <- keys[j]
         tags$button(class = paste0("shelf", if (identical(shelf(), k)) " on" else ""),
                     `data-input` = "shelf", `data-value` = k,
+                    title = if (n_guess[j]) sprintf("%d with this shelf + %d guessed by the app", n_real[j], n_guess[j]),
                     span(class = "shelf-name", cap(k)),
-                    span(class = "shelf-bar", span(style = sprintf("width:%.0f%%", 100 * tab[[k]] / mx))),
-                    span(class = "shelf-n", tab[[k]])))),
-      if (unc > 0) p(class = "noshelf", sprintf("\U0001F4E6 %d foods have no shelf yet. ", unc),
-                     tags$a(href = "#", `data-input` = "shelf", `data-value` = "Uncategorised", "Show them")))
+                    span(class = "shelf-bar",
+                         if (n_real[j]) span(class = "sb-real", style = sprintf("width:%.1f%%", 100 * n_real[j] / mx)),
+                         if (n_guess[j]) span(class = "sb-guess", style = sprintf("width:%.1f%%", 100 * n_guess[j] / mx))),
+                    span(class = "shelf-n", n_real[j] + n_guess[j]))
+      })),
+      if (unc > 0) div(class = "noshelf",
+        p(sprintf("\U0001F4E6 %d foods have no shelf yet. ", unc),
+          tags$a(href = "#", `data-input` = "shelf", `data-value` = "Uncategorised", "Show them")),
+        if (length(guessed)) p(class = "hint", sprintf(paste(
+          "The app guessed a shelf for %d of them (striped): the 5 approved foods with the most alike %s vote.",
+          "Tested on %d approved foods: when the app makes a guess (%d%% of them), it is right %d%% of the time.",
+          "It is a guess: you decide."),
+          length(guessed), if (ds() == "text") "name" else "numbers", tst$n, round(100 * tst$shown / tst$n), round(100 * tst$right / max(1, tst$shown)))))
+    )
   })
 
   # ---- how sure is the app ---------------------------------------------
@@ -595,7 +658,16 @@ server <- function(input, output, session) {
   })
   output$howsure <- renderUI({
     th <- threshold()
-    if (ds() == "text") {
+    # "Are there many similar products?" for all foods at once
+    b <- sim()$best; ok <- b$comparable
+    n_above <- rowSums(sim()$score[b$id[ok], , drop = FALSE] >= th, na.rm = TRUE)
+    many <- p(class = "many", strong("Are there many look-alikes? "),
+              sprintf("At this setting, %d food%s %s none above the line, %d %s one, and %d %s more than one%s.",
+                      sum(n_above == 0), if (sum(n_above == 0) == 1) "" else "s", if (sum(n_above == 0) == 1) "has" else "have",
+                      sum(n_above == 1), if (sum(n_above == 1) == 1) "has" else "have",
+                      sum(n_above > 1), if (sum(n_above > 1) == 1) "has" else "have",
+                      if (any(n_above > 1)) sprintf(" (at most %d)", max(n_above)) else ""))
+    tagList(many, if (ds() == "text") {
       pr <- model_proof(MODEL, th)
       verdict <- if (pr$p < 0.05 && pr$b > pr$c) c("ok", "\u2705 Better than the old rule, and not by luck.")
                  else if (pr$b > pr$c) c("maybe", "\U0001F937 A bit better than the old rule, but this could be luck.")
@@ -619,8 +691,34 @@ server <- function(input, output, session) {
           "It was tested fairly: every pair got its score from a version of the app that never saw that pair (5-fold cross-validation).",
           "Easier = more copies found, but more false alarms. Stricter = fewer false alarms, but more copies slip through."), pr$n)))
     } else {
-      p(class = "hint", "These foods have only numbers, no name or barcode. Different foods can have the same numbers: 316 rows in this file have exactly the same numbers as another row. So the app can only give a hint here: always check the package.")
-    }
+      # both sides of "How strict?", measured on test copies (R/tradeoff.R)
+      x <- tradeoff_at(NUM_TRADEOFF, th)
+      lv <- STRICTNESS$numeric; cur <- input$strict %||% "normal"
+      at <- lapply(lv, function(t) tradeoff_at(NUM_TRADEOFF, t))
+      cell <- function(k, v) tags$td(class = if (k == cur) "on", v)
+      tagList(
+        div(class = "proof",
+            div(class = "proof-cell good", div(class = "proof-num", sprintf("%d of %d", x$found, x$n)),
+                div(class = "proof-lab", "test copies found"),
+                div(class = "proof-ci", sprintf("95%% sure the real rate is %d–%d%%", round(100 * x$lo), round(100 * x$hi)))),
+            div(class = "proof-cell", div(class = "proof-num", pct(x$fa)),
+                div(class = "proof-lab", "false alarms"),
+                div(class = "proof-ci", sprintf("approved foods that get a look-alike above the line (of %d)", x$n_neg)))),
+        tags$table(class = "cmp trade",
+          tags$thead(tags$tr(tags$th("How strict?"), lapply(names(lv), function(k)
+            tags$th(class = if (k == cur) "on", sprintf("%s (%d%%)", cap(k), round(100 * lv[[k]])))))),
+          tags$tbody(
+            tags$tr(tags$th("Test copies found"), lapply(names(lv), function(k) cell(k, pct(at[[k]]$found / at[[k]]$n)))),
+            tags$tr(tags$th("False alarms"), lapply(names(lv), function(k) cell(k, pct(at[[k]]$fa)))))),
+        p(class = "hint", sprintf(paste(
+          "How do we know? These foods have no name or barcode, so there are no known copies. So we made %d test copies:",
+          "approved foods typed in again, with every number up to %d%% off and rounded like on a real label.",
+          "A false alarm is an approved food that the app would call a copy of another approved food.",
+          "Some of those are real copies: 316 rows in this file have exactly the same numbers as another row. So the real rate is a bit lower,",
+          "but it also means equal numbers are no proof: always check the package."),
+          x$n, round(100 * TRADEOFF_NOISE))),
+        p(class = "hint", "Easier = more copies found, but more false alarms. Stricter = fewer false alarms, but more copies slip through."))
+    })
   })
 
   # ---- download ---------------------------------------------------------
@@ -633,6 +731,8 @@ server <- function(input, output, session) {
         data.frame(file = DATASET_NAME[[x$dataset[1]]], food = food_title(D, x$id, x$dataset[1]), id = x$id,
                    decision = unname(DECISION[x$decision]),
                    same_as = ifelse(is.na(x$match_id) | x$match_id == "", "", food_title(D, x$match_id, x$dataset[1])),
+                   shelf_guess = { g <- shelf_guesses(x$dataset[1]); i <- match(x$id, g$id)
+                                   ifelse(g$show[i] %in% TRUE, g$guess[i], "") },
                    time = x$time, stringsAsFactors = FALSE)
       }))
       # proposed values from the internet, for the new foods (text file)
@@ -643,7 +743,7 @@ server <- function(input, output, session) {
         out$online_source <- vapply(out$id, function(i) o[[i]]$res$url %||% "", "")
       }
       if (is.null(out)) out <- data.frame(file = character(), food = character(), id = character(),
-                                          decision = character(), same_as = character(), time = character())
+                                          decision = character(), same_as = character(), shelf_guess = character(), time = character())
       utils::write.csv(out, file, row.names = FALSE)
     })
 }
