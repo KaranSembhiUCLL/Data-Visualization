@@ -23,8 +23,20 @@ We received two Excel files, and we are not allowed to merge them:
 
 So each file needs its own definition of "similar". That is the core of the assignment.
 
+## Getting the data
+
+The dataset is **not** in this repository. Get the two Excel files from the course assignment on Toledo (Data Visualisation & Analytics, MBI86h) and put them here, with exactly these names:
+
+```
+foodcheck/data/text_food.xlsx      # names, brands, barcodes, categories
+foodcheck/data/numeric_food.xlsx   # nutrients per 100 g, no names
+```
+
+The folder `foodcheck/data/` is in `.gitignore`, together with everything the app generates from the data (`cache/`, `decisions.csv`, `added_foods.csv`, `online_values.rds`), so none of it is uploaded.
+
 ## Run it
 
+0. Put the two data files in `foodcheck/data/` (see above).
 1. Install R (≥ 4.2) and the packages (one time):
    ```r
    install.packages(c("shiny", "bslib", "stringdist", "readxl", "httr2", "jsonlite"))

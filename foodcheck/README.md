@@ -9,6 +9,7 @@ and all text is in plain language: no jargon, no table codes.
 
 ## Run it
 
+0. Put the two data files from the course assignment (Toledo) in `data/`, named `text_food.xlsx` and `numeric_food.xlsx`. They are not in this repository (see `.gitignore`).
 1. Install R (≥ 4.2) and the packages (one time):
    ```r
    install.packages(c("shiny", "bslib", "stringdist", "readxl", "httr2", "jsonlite"))
@@ -78,11 +79,11 @@ it joins the list (saved in `added_foods.csv`), and for foods with a name the ap
 | `fetch_online.R` | Background job: looks up all new foods online |
 | `www/charts.js` | The D3 histogram (Q6), clickable |
 | `www/app.js` | Clicks on the list and buttons → Shiny inputs |
-| `cache/` | Saved model and scores (rebuilt when data or code changes) |
-| `decisions.csv` | The dietitian's decisions |
-| `added_foods.csv` | Foods typed in with "Add a food" |
-| `online_values.rds` | Nutrition values found online (per food, with source and date) |
-| `data/` | The two original Excel files. They are never merged. |
+| `cache/` | Saved model and scores (rebuilt when data or code changes). Generated, not in the repo |
+| `decisions.csv` | The dietitian's decisions. Generated, not in the repo |
+| `added_foods.csv` | Foods typed in with "Add a food". Generated, not in the repo |
+| `online_values.rds` | Nutrition values found online (per food, with source and date). Generated, not in the repo |
+| `data/` | The two original Excel files (`text_food.xlsx`, `numeric_food.xlsx`). Not in the repo: get them from the course assignment. They are never merged. |
 
 ## How the app decides "copy"
 
