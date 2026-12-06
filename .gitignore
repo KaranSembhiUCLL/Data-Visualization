@@ -1,3 +1,7 @@
 # Data-Visualization
 Project
-.DS_Store
+.DS_Storefoodcheck/data/
+foodcheck/cache/
+foodcheck/decisions.csv
+foodcheck/added_foods.csv
+foodcheck/online_values.rds
