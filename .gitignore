@@ -1,6 +1,7 @@
 # Data-Visualization
 Project
-.DS_Storefoodcheck/data/
+.DS_Store
+foodcheck/data/
 foodcheck/cache/
 foodcheck/decisions.csv
 foodcheck/added_foods.csv
